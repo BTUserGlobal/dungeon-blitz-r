@@ -4226,20 +4226,8 @@ export class CombatHandler {
             return;
         }
 
-        // Damage never goes back to the player who is taking it.
-        //
-        // 0x78 used to discard every negative delta at the client's door -- method_3000 opened
-        // with `if (!ent || amount <= 0) return` -- so nothing here ever applied damage to
-        // anybody. patch-dungeonblitz-charregen-damage-channel.ts removes that gate, which
-        // makes this line live for the first time.
-        //
-        // For the other members that is the point: their screen learns the victim's new
-        // health. For the victim it is a second application of a hit their own client already
-        // ran, so they are excluded.
-        const targetInclusion = delta < 0 ? false : includeTarget;
-
         const payload = CombatHandler.buildHpDeltaPayload(targetSession.clientEntID, delta);
-        CombatHandler.broadcastToCombatRoom(targetSession, CombatHandler.CLIENT_HEAL_PACKET_ID, payload, targetInclusion, [targetSession.clientEntID]);
+        CombatHandler.broadcastToCombatRoom(targetSession, CombatHandler.CLIENT_HEAL_PACKET_ID, payload, includeTarget, [targetSession.clientEntID]);
     }
 
     private static broadcastPlayerState(targetSession: Client, entState: number, roomScoped: boolean = false): void {
@@ -5002,15 +4990,18 @@ export class CombatHandler {
      * It used to ride ConcussionBolt, the discipline's *ranged* attack, with no Defense term
      * at all (issue #670).
      *
-     * Both terms run at 0.1%. A level-50 Paladin runs about 122k max HP and 1,680 Defense
-     * (GearType's per-level rune tables) against a basic swing of 5,264 -- BaseDamageMult 1.0
-     * times Attack -- so the passive is worth 122 + 2 = 124, about 2.4% of a swing. Health is
-     * the whole of it in practice: max HP is some 65 times Defense in absolute terms, so an
-     * equal rate on both makes the Defense term a rounding line rather than a reason to stack
-     * Defense. Earlier passes: 0.3% / 30% (368 + 504, ~17% of a swing), then 0.01% / 0.1%
-     * (14 damage), then 0.001% / 0.01% (1 damage).
+     * The rates are the ones asked for: 0.001% of max HP and 0.01% of Defense. They are
+     * very small against the client's own stat tables, and the size is worth writing down so
+     * a later reader does not mistake it for a bug. A level-50 Paladin runs about 122k max HP
+     * and 1,680 Defense (GearType's per-level rune tables) against a basic swing of 5,264 --
+     * BaseDamageMult 1.0 times Attack. That is round(1.22) + round(0.168) = 1 damage per
+     * swing, and the Defense half rounds away entirely below 5,000 Defense, which no Paladin
+     * reaches. Earlier passes ran at 0.3% / 30% (368 + 504, about 17% of a swing) and before
+     * that at 0.01% / 0.1% (14 damage); this is two orders of magnitude under the smaller of
+     * the two.
      *
-     * The two terms are rounded separately, so each is independently floored at 0.
+     * The two terms are rounded separately, so each is independently floored at 0 -- a
+     * Defense charm cannot push the armor term off zero at any Defense a character can wear.
      *
      * The Defense half needed the client to start telling the server its Defense, which it
      * never had: patch-dungeonblitz-combat-stats-armor appends armorClass to packet 0xFC.
@@ -5020,8 +5011,8 @@ export class CombatHandler {
      * Health half still lands and the Defense half is simply absent, which is the failure
      * mode worth having.
      */
-    private static readonly SENTINEL_MAX_HP_RATE = 0.001;
-    private static readonly SENTINEL_ARMOR_RATE = 0.001;
+    private static readonly SENTINEL_MAX_HP_RATE = 0.00001;
+    private static readonly SENTINEL_ARMOR_RATE = 0.0001;
     private static readonly SENTINEL_MELEE_POWER_NAMES = [
         'SwordMelee',
         'MaceMelee',
@@ -5137,65 +5128,17 @@ export class CombatHandler {
             return 0;
         }
 
-        // Three places carry the declared stats, and none of them alone is enough. Command
-        // Handler writes 0xFC to both entity records, but an entity record is rebuilt on every
-        // level change, door hand-off and respawn, so a hit can land against a fresh copy that
-        // has no stats on it yet; the session fields are written by the same handler and
-        // outlive all of that. With both entity copies blank -- which is the state a hit right
-        // after a room change sees -- the passive used to pay nothing and say nothing, which
-        // reads exactly like "the Justicar passive does not work".
+        // Either copy of the player's entity will do -- CommandHandler writes the declared
+        // stats to both the session's own map and the level's -- but only one of them is
+        // guaranteed to be in hand at a given hit site.
         const localSource = sourceSession.clientEntID > 0 ? sourceSession.entities.get(sourceSession.clientEntID) : null;
-        const attack = Math.max(
-            Number(sourceEntity?.meleeDamage ?? 0),
-            Number(localSource?.meleeDamage ?? 0),
-            Number(sourceSession.authoritativeAttack ?? 0)
-        );
-        const expertise = Math.max(
-            Number(sourceEntity?.magicDamage ?? 0),
-            Number(localSource?.magicDamage ?? 0),
-            Number(sourceSession.authoritativeExpertise ?? 0)
-        );
+        const attack = Math.max(Number(sourceEntity?.meleeDamage ?? 0), Number(localSource?.meleeDamage ?? 0));
+        const expertise = Math.max(Number(sourceEntity?.magicDamage ?? 0), Number(localSource?.magicDamage ?? 0));
         if (!Number.isFinite(attack) || !Number.isFinite(expertise) || attack <= 0 || expertise <= 0) {
-            // Loud on purpose: the only way this branch is taken is a Justicar who has not
-            // sent 0xFC yet, and it is otherwise indistinguishable from the passive being off.
-            if (CombatHandler.noteJusticarLog(sourceSession)) {
-                console.warn('[Justicar] passive skipped: no declared Attack/Expertise', {
-                    character: sourceSession.character?.name ?? '?',
-                    attack,
-                    expertise,
-                    hit: damage
-                });
-            }
             return 0;
         }
 
-        const bonus = Math.round(damage * CombatHandler.JUSTICAR_EXPERTISE_TO_ATTACK_RATE * (expertise / attack));
-        // Throttled like the Soulthief log: enough to prove the passive is paying and how
-        // much, without one line per swing.
-        if (CombatHandler.noteJusticarLog(sourceSession)) {
-            console.log('[Justicar] passive bonus', {
-                character: sourceSession.character?.name ?? '?',
-                attack,
-                expertise,
-                hit: damage,
-                bonus
-            });
-        }
-        return bonus;
-    }
-
-    private static readonly justicarBonusLoggedAt = new Map<string, number>();
-
-    /** True at most once per SOULTHIEFT_LOG_THROTTLE_MS per session. */
-    private static noteJusticarLog(session: Client): boolean {
-        const now = Date.now();
-        const key = String(session.token ?? session.character?.name ?? '?');
-        const lastAt = Math.max(0, Number(CombatHandler.justicarBonusLoggedAt.get(key) ?? 0));
-        if (now - lastAt < CombatHandler.SOULTHIEFT_LOG_THROTTLE_MS) {
-            return false;
-        }
-        CombatHandler.justicarBonusLoggedAt.set(key, now);
-        return true;
+        return Math.round(damage * CombatHandler.JUSTICAR_EXPERTISE_TO_ATTACK_RATE * (expertise / attack));
     }
 
     private static updatePlayerTargetAfterHit(targetSession: Client, damage: number, preventDeath: boolean = false): PlayerHitResolution {
@@ -6091,37 +6034,6 @@ export class CombatHandler {
                 -CombatHandler.clampRelayPowerHitDamage(packetDamage),
                 -displayRelayDamage
             );
-        } else if (
-            !serverAuthorityNpcResolution &&
-            isPlayerSource &&
-            sourceSession === client &&
-            targetEntity &&
-            !targetEntity.isPlayer &&
-            !targetSession &&
-            damage > packetDamage
-        ) {
-            // The third kind of hostile: neither party-shared (converge, above) nor server
-            // authoritative (absolute HP push, below). On those levels the attacker's own
-            // client owns the body's health and has already applied exactly the damage the
-            // packet carried; nothing ever tells it about the server's rewrite. The passives
-            // were real in the server's records and absent from the fight -- the enemy died on
-            // the client's unboosted count -- which is what "the Justicar passive does nothing"
-            // looks like from inside the game.
-            //
-            // The leftover goes to the attacker alone, over the same negative-0x78 channel
-            // converge uses (live damage since patch-dungeonblitz-charregen-damage-channel).
-            // Clamped to what the server actually applied so a nearly-dead target cannot be
-            // over-corrected.
-            const rewriteDelta = Math.max(
-                0,
-                Math.round(Math.min(damage - packetDamage, CombatHandler.clampRelayPowerHitDamage(relayDamage)))
-            );
-            if (rewriteDelta > 0 && targetId > 0) {
-                client.send(
-                    CombatHandler.CLIENT_HEAL_PACKET_ID,
-                    CombatHandler.buildHpDeltaPayload(targetId, -rewriteDelta)
-                );
-            }
         }
         if (serverAuthorityNpcResolution?.entity) {
             CombatHandler.rememberServerAuthorityProxyHpApply(
