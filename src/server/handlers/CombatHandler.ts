@@ -4225,16 +4225,10 @@ export class CombatHandler {
             return;
         }
 
-        // Damage never goes back to the player who is taking it.
-        //
-        // 0x78 used to discard every negative delta at the client's door -- method_3000 opened
-        // with `if (!ent || amount <= 0) return` -- so nothing here ever applied damage to
-        // anybody. patch-dungeonblitz-charregen-damage-channel.ts removes that gate, which
-        // makes this line live for the first time.
-        //
-        // For the other members that is the point: their screen learns the victim's new
-        // health. For the victim it is a second application of a hit their own client already
-        // ran, so they are excluded.
+        // Damage never goes back to the player who is taking it: their own client ran that hit
+        // and would apply it a second time. Harmless while 0x78 discards negative deltas
+        // (LinkUpdater.method_3000 returns on `amount <= 0` in the shipped client), and the
+        // guard that has to be here the moment that gate is ever patched open.
         const targetInclusion = delta < 0 ? false : includeTarget;
 
         const payload = CombatHandler.buildHpDeltaPayload(targetSession.clientEntID, delta);
@@ -4988,184 +4982,29 @@ export class CombatHandler {
     }
 
     /**
-     * Sentinel: 0.1% of the wearer's maximum Health is converted into Attack -- health is the
-     * stat the discipline stacks, and this is what makes stacking it offensive.
+     * The two Paladin discipline passives -- the Sentinel's "0.1% of your maximum Health is
+     * converted into Attack" and the Justicar's "5% of your Expertise is converted into
+     * Attack" -- deliberately live in the CLIENT, not here.
      *
-     * Both Paladin passives are stat conversions now and share one shape (see
-     * convertStatToAttackBonus): a conversion into Attack is not a flat add to one swing, it
-     * is a bigger Attack for everything the character casts, so the bonus rides every power
-     * and scales with each power's BaseDamageMult exactly as real Attack would.
+     * They were server-side first: getSentinelMaxHpBonus and getJusticarExpertiseBonus added
+     * their share onto `damage` a few hundred lines below, right where the Soulthief passive
+     * still does. From inside the game they did nothing, and the reason is structural rather
+     * than a bug that could be fixed in place. The client computes the hit, draws the number,
+     * and on every level where it spawned the enemy it also owns that enemy's health and
+     * decides when it dies -- so a number added here afterwards was invisible, and on those
+     * levels had no effect at all. Two ways of delivering it after the fact were tried and
+     * both failed on their own terms: writing the bonus into class_91.method_175 moved the
+     * combat *log* line rather than the floater, and sending the difference as a negative
+     * PKTTYPE_CHAR_REGEN made the target take a second, separate hit that the client drew as
+     * its own damage number beside every swing.
      *
-     * That is a change from the two earlier shapes this passive had. It rode ConcussionBolt,
-     * the discipline's *ranged* attack, as a flat add (issue #670); then the weapon melee
-     * swings (SwordMelee/MaceMelee/AxeMelee/PunchMelee and the Sentinel Form pair) as a flat
-     * add plus a Defense term. The melee gate and the Defense term are both gone: "converted
-     * into attack" names one stat and no subset of powers.
-     *
-     * Size at level 50: about 122k max HP is 122 Attack on top of roughly 5,264, so a little
-     * over 2% more damage on every cast. Earlier passes, for reference, ran the melee-only
-     * flat add at 0.3% + 30% of Defense (~17% of one swing), then 0.01% + 0.1% (14 damage),
-     * then 0.001% + 0.01% (1 damage).
-     *
-     * The server owns this because only the server knows MasterClass: the powers involved are
-     * shared by the whole class, so a weapon- or power-data change would have handed the
-     * bonus to every Justicar and Templar as well.
+     * So the conversion is applied where Attack is read, in CombatState.method_1192, by
+     * scripts/patch-dungeonblitz-paladin-passive-attack.ts. The damage the client reports
+     * already carries it, this handler applies what it is told, and there is exactly one
+     * number on screen. The Soulthief passive is a different case and stays server-side: it
+     * scales off the *target's* health pool, which the attacker's client does not know.
      */
-    private static readonly SENTINEL_MAX_HP_TO_ATTACK_RATE = 0.001;
 
-    /**
-     * The shape both Paladin passives share: `rate` of `stat` becomes Attack.
-     *
-     * Attack is not a number the server owns -- the client derives it from gear, runes and
-     * mods and reports it in packet 0xFC as meleeDamage -- so the conversion is applied to the
-     * hit instead of to the stat. A hit is the power's BaseDamageMult times Attack, so
-     * multiplying it by (rate * stat) / Attack lands exactly the number a bigger Attack would
-     * have produced, for every power that scales off Attack, which for a Paladin is all of
-     * them. The power's own multiplier is carried for free: a x3 power converts three times as
-     * much as a x1 swing, which is what a stat does and a flat per-hit add does not.
-     *
-     * Attack itself is read from the attacker's entity records first and the session second.
-     * The entity records are the live copies but they are rebuilt on every level change, door
-     * hand-off and respawn, so a hit can arrive while both are fresh objects with no stats on
-     * them; the session fields are written by the same 0xFC handler and outlive all of that.
-     * With no source at all the passive pays nothing rather than guessing.
-     */
-    private static convertStatToAttackBonus(
-        sourceSession: Client,
-        sourceEntity: any,
-        damage: number,
-        stat: number,
-        rate: number,
-        label: string
-    ): number {
-        if (!Number.isFinite(stat) || stat <= 0) {
-            return 0;
-        }
-
-        const localSource = sourceSession.clientEntID > 0 ? sourceSession.entities.get(sourceSession.clientEntID) : null;
-        const attack = Math.max(
-            Number(sourceEntity?.meleeDamage ?? 0),
-            Number(localSource?.meleeDamage ?? 0),
-            Number(sourceSession.authoritativeAttack ?? 0)
-        );
-        if (!Number.isFinite(attack) || attack <= 0) {
-            // Loud on purpose: a passive that silently pays nothing is indistinguishable from
-            // a passive that is switched off, which is how both of these were reported broken.
-            if (CombatHandler.notePaladinPassiveLog(sourceSession)) {
-                console.warn(`[${label}] passive skipped: no declared Attack`, {
-                    character: sourceSession.character?.name ?? '?',
-                    stat,
-                    hit: damage
-                });
-            }
-            return 0;
-        }
-
-        const bonus = Math.round(damage * rate * (stat / attack));
-        if (CombatHandler.notePaladinPassiveLog(sourceSession)) {
-            console.log(`[${label}] passive bonus`, {
-                character: sourceSession.character?.name ?? '?',
-                attack,
-                stat,
-                rate,
-                hit: damage,
-                bonus
-            });
-        }
-        return bonus;
-    }
-
-    private static readonly paladinPassiveLoggedAt = new Map<string, number>();
-
-    /** True at most once per SOULTHIEFT_LOG_THROTTLE_MS per session, so this is not per swing. */
-    private static notePaladinPassiveLog(session: Client): boolean {
-        const now = Date.now();
-        const key = String(session.token ?? session.character?.name ?? '?');
-        const lastAt = Math.max(0, Number(CombatHandler.paladinPassiveLoggedAt.get(key) ?? 0));
-        if (now - lastAt < CombatHandler.SOULTHIEFT_LOG_THROTTLE_MS) {
-            return false;
-        }
-        CombatHandler.paladinPassiveLoggedAt.set(key, now);
-        return true;
-    }
-
-    private static getSentinelMaxHpBonus(
-        sourceSession: Client | null,
-        sourceEntity: any,
-        baseDamage: number
-    ): number {
-        if (
-            !sourceSession?.character ||
-            Number(sourceSession.character.MasterClass ?? 0) !== MasterClassID.Sentinel
-        ) {
-            return 0;
-        }
-
-        const damage = Math.max(0, Math.round(Number(baseDamage) || 0));
-        if (damage <= 0) {
-            return 0;
-        }
-
-        // Max HP comes off the session: it is the one the server already treats as
-        // authoritative for this player (0xFC, clamped), and the entity copies mirror it.
-        const maxHp = Math.max(0, Math.round(Number(sourceSession.authoritativeMaxHp ?? 0) || 0));
-        return CombatHandler.convertStatToAttackBonus(
-            sourceSession,
-            sourceEntity,
-            damage,
-            maxHp,
-            CombatHandler.SENTINEL_MAX_HP_TO_ATTACK_RATE,
-            'Sentinel'
-        );
-    }
-
-    /**
-     * Justicar: 5% of the discipline's Expertise is converted into Attack (issue #670). The
-     * Justicar had no passive at all before this, and it shipped at 10%, which was too strong
-     * for something that rides every power with no cost and no cooldown.
-     *
-     * Same conversion as the Sentinel's, over Expertise instead of max Health -- the client
-     * reports it in 0xFC as magicDamage. See convertStatToAttackBonus.
-     *
-     * Like Soulthieft, the floating combat number the attacker's own client draws will show
-     * the hit before the bonus; the health bar is server authoritative and drops by the real
-     * amount. Unlike a stat change it also does not show up in the Armory's Attack figure,
-     * which is why the passive is spelled out on AxeFlurry's tooltip instead.
-     */
-    private static readonly JUSTICAR_EXPERTISE_TO_ATTACK_RATE = 0.05;
-
-    private static getJusticarExpertiseBonus(
-        sourceSession: Client | null,
-        sourceEntity: any,
-        baseDamage: number
-    ): number {
-        if (
-            !sourceSession?.character ||
-            Number(sourceSession.character.MasterClass ?? 0) !== MasterClassID.Justicar
-        ) {
-            return 0;
-        }
-
-        const damage = Math.max(0, Math.round(Number(baseDamage) || 0));
-        if (damage <= 0) {
-            return 0;
-        }
-
-        const localSource = sourceSession.clientEntID > 0 ? sourceSession.entities.get(sourceSession.clientEntID) : null;
-        const expertise = Math.max(
-            Number(sourceEntity?.magicDamage ?? 0),
-            Number(localSource?.magicDamage ?? 0),
-            Number(sourceSession.authoritativeExpertise ?? 0)
-        );
-        return CombatHandler.convertStatToAttackBonus(
-            sourceSession,
-            sourceEntity,
-            damage,
-            expertise,
-            CombatHandler.JUSTICAR_EXPERTISE_TO_ATTACK_RATE,
-            'Justicar'
-        );
-    }
 
     private static updatePlayerTargetAfterHit(targetSession: Client, damage: number, preventDeath: boolean = false): PlayerHitResolution {
         if (damage <= 0 || !targetSession.character || targetSession.clientEntID <= 0) {
@@ -5832,8 +5671,6 @@ export class CombatHandler {
             damage = AdminRuntimeSettings.scaleDamage(damage);
             soulthieftBonus = CombatHandler.getSoulthieftMaxHpBonus(sourceSession, targetEntity, damage, levelScope);
             damage += soulthieftBonus;
-            damage += CombatHandler.getSentinelMaxHpBonus(sourceSession, sourceEntity, damage);
-            damage += CombatHandler.getJusticarExpertiseBonus(sourceSession, sourceEntity, damage);
         } else if (isPlayerSource && targetSession && targetSession !== sourceSession) {
             // PvP. The hostile branch above is gated on a non-player target, so a player
             // target used to skip every server-side damage rewrite -- the Soulthief passive
@@ -6060,37 +5897,6 @@ export class CombatHandler {
                 -CombatHandler.clampRelayPowerHitDamage(packetDamage),
                 -displayRelayDamage
             );
-        } else if (
-            !serverAuthorityNpcResolution &&
-            isPlayerSource &&
-            sourceSession === client &&
-            targetEntity &&
-            !targetEntity.isPlayer &&
-            !targetSession &&
-            damage > packetDamage
-        ) {
-            // The third kind of hostile: neither party-shared (converge, above) nor server
-            // authoritative (absolute HP push, below). On those levels the attacker's own
-            // client owns the body's health and has already applied exactly the damage the
-            // packet carried; nothing ever tells it about the server's rewrite. The passives
-            // were real in the server's records and absent from the fight -- the enemy died on
-            // the client's unboosted count -- which is what "the Paladin passives do nothing"
-            // looks like from inside the game.
-            //
-            // The leftover goes to the attacker alone, over the same negative-0x78 channel
-            // converge uses (live damage since patch-dungeonblitz-charregen-damage-channel).
-            // Clamped to what the server actually applied so a nearly-dead target cannot be
-            // over-corrected.
-            const rewriteDelta = Math.max(
-                0,
-                Math.round(Math.min(damage - packetDamage, CombatHandler.clampRelayPowerHitDamage(relayDamage)))
-            );
-            if (rewriteDelta > 0 && targetId > 0) {
-                client.send(
-                    CombatHandler.CLIENT_HEAL_PACKET_ID,
-                    CombatHandler.buildHpDeltaPayload(targetId, -rewriteDelta)
-                );
-            }
         }
         if (serverAuthorityNpcResolution?.entity) {
             CombatHandler.rememberServerAuthorityProxyHpApply(
