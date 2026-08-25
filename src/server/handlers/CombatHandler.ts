@@ -4990,21 +4990,18 @@ export class CombatHandler {
      * It used to ride ConcussionBolt, the discipline's *ranged* attack, with no Defense term
      * at all (issue #670).
      *
-     * The rates are picked against the client's own stat tables rather than guessed. The
-     * issue first asked for 0.01% of max HP and 0.1% of Defense; shipping those showed how
-     * small they are. A level-50 Paladin runs about 122k max HP and 1,680 Defense (GearType's
-     * per-level rune tables) against a basic swing of 5,264 -- BaseDamageMult 1.0 times
-     * Attack -- so the passive was worth 14 damage, a quarter of one percent. At the rates
-     * below it is 368 + 504, about 17% of a swing, and that share holds within half a point
-     * at every level from 10 to 50 because the gear tables and the HP table climb together.
+     * The rates are the ones asked for: 0.001% of max HP and 0.01% of Defense. They are
+     * very small against the client's own stat tables, and the size is worth writing down so
+     * a later reader does not mistake it for a bug. A level-50 Paladin runs about 122k max HP
+     * and 1,680 Defense (GearType's per-level rune tables) against a basic swing of 5,264 --
+     * BaseDamageMult 1.0 times Attack. That is round(1.22) + round(0.168) = 1 damage per
+     * swing, and the Defense half rounds away entirely below 5,000 Defense, which no Paladin
+     * reaches. Earlier passes ran at 0.3% / 30% (368 + 504, about 17% of a swing) and before
+     * that at 0.01% / 0.1% (14 damage); this is two orders of magnitude under the smaller of
+     * the two.
      *
-     * Defense is deliberately the larger term despite being much the smaller stat. A Sentinel
-     * who stacks Defense should out-damage one who stacks raw Health -- that is the point of
-     * the discipline -- and the 10:1 rate ratio the issue proposed inverts it, because max HP
-     * is some 65 times Defense in absolute terms.
-     *
-     * The ceiling to measure against is Holy Smash, which draws 3 x Defense from one 20-mana
-     * cast. This is a tenth of that, on an attack that costs nothing and swings every 435ms.
+     * The two terms are rounded separately, so each is independently floored at 0 -- a
+     * Defense charm cannot push the armor term off zero at any Defense a character can wear.
      *
      * The Defense half needed the client to start telling the server its Defense, which it
      * never had: patch-dungeonblitz-combat-stats-armor appends armorClass to packet 0xFC.
@@ -5014,8 +5011,8 @@ export class CombatHandler {
      * Health half still lands and the Defense half is simply absent, which is the failure
      * mode worth having.
      */
-    private static readonly SENTINEL_MAX_HP_RATE = 0.003;
-    private static readonly SENTINEL_ARMOR_RATE = 0.3;
+    private static readonly SENTINEL_MAX_HP_RATE = 0.00001;
+    private static readonly SENTINEL_ARMOR_RATE = 0.0001;
     private static readonly SENTINEL_MELEE_POWER_NAMES = [
         'SwordMelee',
         'MaceMelee',
@@ -5094,13 +5091,16 @@ export class CombatHandler {
     }
 
     /**
-     * Justicar: a tenth of the discipline's Expertise is added to its Attack (issue #670).
+     * Justicar: a twentieth of the discipline's Expertise is added to its Attack (issue #670).
      * The Justicar had no passive at all before this.
+     *
+     * It shipped at 10% and came back too strong for how cheap it is -- it rides every power
+     * the discipline has, with no cost and no cooldown -- so the rate is 5%.
      *
      * Expressed as a share of the hit rather than as a stat, because a stat is not something
      * the server owns -- the client computes Attack and Expertise and reports both in 0xFC as
      * meleeDamage and magicDamage. A hit's damage is the power's BaseDamageMult times Attack,
-     * so scaling it by Expertise/Attack lands the same number that adding 10% of Expertise to
+     * so scaling it by Expertise/Attack lands the same number that adding 5% of Expertise to
      * Attack would have, for any power that scales off Attack -- which for a Paladin is all of
      * them.
      *
@@ -5109,7 +5109,7 @@ export class CombatHandler {
      * amount. Unlike a stat change it also does not show up in the Armory's Attack figure,
      * which is why the passive is spelled out on AxeFlurry's tooltip instead.
      */
-    private static readonly JUSTICAR_EXPERTISE_TO_ATTACK_RATE = 0.1;
+    private static readonly JUSTICAR_EXPERTISE_TO_ATTACK_RATE = 0.05;
 
     private static getJusticarExpertiseBonus(
         sourceSession: Client | null,

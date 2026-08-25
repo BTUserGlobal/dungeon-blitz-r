@@ -22,13 +22,13 @@ import {
 /**
  * Show the Sentinel passive in the damage floaters (issue #726).
  *
- * The Sentinel passive ("your melee attacks also strike for 0.3% of your maximum
- * Health and 30% of your Defense") lives on the server: CombatHandler adds
+ * The Sentinel passive ("your melee attacks also strike for 0.001% of your maximum
+ * Health and 0.01% of your Defense") lives on the server: CombatHandler adds
  * getSentinelMaxHpBonus to every melee hit, because the server is the only side
  * that can tell a Sentinel from a Justicar or Templar by MasterClass. That works,
  * but the client draws its own floating damage numbers from the hits it computed
  * locally, before the server's bonus lands -- so equipping a Defense charm moved
- * the hit by 30% of the charm's Defense and the player could never see it. The
+ * the hit by a share of the charm's Defense and the player could never see it. The
  * passive read as doing nothing at all.
  *
  * This patch shows the bonus where the player looks: the damage floaters. The
@@ -37,8 +37,8 @@ import {
  * simply keeps today's behavior.
  *
  *   - The computation mirrors CombatHandler.SENTINEL_MAX_HP_RATE /
- *     SENTINEL_ARMOR_RATE (0.003 / 0.3) and the SENTINEL_MELEE_POWER_NAMES set,
- *     using 3 * maxHP / 1000 and 3 * armorClass / 10 so no double constants are
+ *     SENTINEL_ARMOR_RATE (0.00001 / 0.0001) and the SENTINEL_MELEE_POWER_NAMES set,
+ *     using maxHP / 1000 / 100 and armorClass / 10000 so no double constants are
  *     needed. Keep them in lockstep or the floater and the health bar disagree.
  *   - The MasterClass check is the same boundary the server uses: without it,
  *     SwordMelee/MaceMelee/AxeMelee/PunchMelee would hand the bonus to every
@@ -81,12 +81,29 @@ const DEFAULT_SWF = path.resolve(
 );
 const INDEX_HTML = path.resolve(__dirname, "..", "..", "client", "content", "localhost", "index.html");
 
-// Must agree with CombatHandler.SENTINEL_MAX_HP_RATE and SENTINEL_ARMOR_RATE.
-// Expressed as integer ratios so the block only needs pushshort operands.
-const MAX_HP_RATE_NUM = 3;
-const MAX_HP_RATE_DEN = 1000;
-const ARMOR_RATE_NUM = 3;
-const ARMOR_RATE_DEN = 10;
+// Must agree with CombatHandler.SENTINEL_MAX_HP_RATE and SENTINEL_ARMOR_RATE:
+// 0.001% of max HP and 0.01% of Defense. Expressed as integer ratios so the block only
+// needs pushshort operands. The denominators are emitted as pushshort
+// operands, whose value must stay inside a signed 16-bit range, so 100000 is emitted as
+// two successive divides (1000 then 100) rather than one out-of-range constant.
+interface Rates {
+    maxHpNum: number;
+    maxHpDen: number[];
+    armorNum: number;
+    armorDen: number[];
+}
+
+const RATES: Rates = { maxHpNum: 1, maxHpDen: [1000, 100], armorNum: 1, armorDen: [10000] };
+
+// Rate sets this patch has shipped before. A SWF patched by an earlier revision carries a
+// block built from one of these, and it has to be stripped rather than prepended to -- the
+// blocks are prefix-matched to decide "already applied", so a rate change that is not listed
+// here would leave the old block in place and add the new one on top of it, doubling the
+// floater bonus. Both null-guard variants of each set are checked.
+const LEGACY_RATES: Rates[] = [
+    // 0.3% of max HP + 30% of Defense.
+    { maxHpNum: 3, maxHpDen: [1000], armorNum: 3, armorDen: [10] },
+];
 
 // Must agree with CombatHandler.SENTINEL_MELEE_POWER_NAMES (the server matches
 // rank-suffixed variants too, but basePowerName is the base name on the client,
@@ -379,28 +396,29 @@ function resolveMultinames(abc: ReturnType<typeof parseAbc>): Mn {
     return out;
 }
 
+const divideBy = (denominators: number[]): Emitted[] =>
+    denominators.flatMap((den) => [pushShort(den), { opcode: OP.divide, pop: 2, push: 1 } as Emitted]);
+
 /**
- * The shared arithmetic: Math.round(3 * ent.maxHP / 1000) + Math.round(3 * ent.armorClass / 10),
+ * The shared arithmetic: Math.round(1 * ent.maxHP / 1000 / 100) + Math.round(1 * ent.armorClass / 10000),
  * where `entity` pushes the attacker Entity (param2 for the melee floater, this.var_3 for the
  * crit floater). Leaves the bonus on the stack.
  */
-function computeBonus(mn: Mn, entity: Emitted[]): Emitted[] {
+function computeBonus(mn: Mn, entity: Emitted[], rates: Rates = RATES): Emitted[] {
     return [
         getLex(mn.Math),
-        { opcode: OP.pushbyte, operands: [["s8", MAX_HP_RATE_NUM]], push: 1 },
+        { opcode: OP.pushbyte, operands: [["s8", rates.maxHpNum]], push: 1 },
         ...entity,
         get(mn.maxHP),
         { opcode: OP.multiply, pop: 2, push: 1 },
-        pushShort(MAX_HP_RATE_DEN),
-        { opcode: OP.divide, pop: 2, push: 1 },
+        ...divideBy(rates.maxHpDen),
         callProp(mn.round, 1),
         getLex(mn.Math),
-        { opcode: OP.pushbyte, operands: [["s8", ARMOR_RATE_NUM]], push: 1 },
+        { opcode: OP.pushbyte, operands: [["s8", rates.armorNum]], push: 1 },
         ...entity,
         get(mn.armorClass),
         { opcode: OP.multiply, pop: 2, push: 1 },
-        pushShort(ARMOR_RATE_DEN),
-        { opcode: OP.divide, pop: 2, push: 1 },
+        ...divideBy(rates.armorDen),
         callProp(mn.round, 1),
         { opcode: OP.add, pop: 2, push: 1 },
     ];
@@ -410,7 +428,7 @@ function computeBonus(mn: Mn, entity: Emitted[]): Emitted[] {
  * param4 += bonus when param4 != 0, param1.basePowerName is a melee power and
  * param2 (the attacker) is a Sentinel. Entry/exit stack 0, uses only locals 1/2/4.
  */
-function buildMeleeHitBlock(mn: Mn, strIdx: Record<string, number>, meleeStr: number[], nullGuards: boolean = true): Buffer {
+function buildMeleeHitBlock(mn: Mn, strIdx: Record<string, number>, meleeStr: number[], nullGuards: boolean = true, rates: Rates = RATES): Buffer {
     const program: Emitted[] = [
         getlocal(4),
         { opcode: 0x2a, pop: 1, push: 2 }, // dup
@@ -458,7 +476,7 @@ function buildMeleeHitBlock(mn: Mn, strIdx: Record<string, number>, meleeStr: nu
         get(mn.mMasterClass),
         pushStr(strIdx.Sentinel),
         { opcode: OP.ifne, branchTo: "notSentinel", pop: 2 },
-        ...computeBonus(mn, [getlocal(2)]),
+        ...computeBonus(mn, [getlocal(2)], rates),
         { opcode: OP.jump, branchTo: "done" },
         { label: "notSentinel" },
         { opcode: OP.pushbyte, operands: [["s8", 0]], push: 1 },
@@ -478,7 +496,7 @@ function buildMeleeHitBlock(mn: Mn, strIdx: Record<string, number>, meleeStr: nu
  * param4 += bonus when param4 != 0, param1 is ProcCriticalHit and this.var_3
  * (the player) is a Sentinel. Entry/exit stack 0, uses only locals 1/4.
  */
-function buildCritBlock(mn: Mn, strIdx: Record<string, number>, procCriticalHitStr: number, nullGuards: boolean = true): Buffer {
+function buildCritBlock(mn: Mn, strIdx: Record<string, number>, procCriticalHitStr: number, nullGuards: boolean = true, rates: Rates = RATES): Buffer {
     const entity: Emitted[] = [getlocal(0), get(mn.var_3)];
     const program: Emitted[] = [
         getlocal(4),
@@ -514,7 +532,7 @@ function buildCritBlock(mn: Mn, strIdx: Record<string, number>, procCriticalHitS
         get(mn.mMasterClass),
         pushStr(strIdx.Sentinel),
         { opcode: OP.ifne, branchTo: "notSentinel", pop: 2 },
-        ...computeBonus(mn, entity),
+        ...computeBonus(mn, entity, rates),
         { opcode: OP.jump, branchTo: "done" },
         { label: "notProc" },
         { opcode: OP.pushbyte, operands: [["s8", 0]], push: 1 },
@@ -624,9 +642,28 @@ function patchSwf(swfPath: string, verifyOnly: boolean): void {
 
     const mn = resolveMultinames(abc);
     const meleeBlock = buildMeleeHitBlock(mn, strIdx, meleeStr, true);
-    const oldMeleeBlock = buildMeleeHitBlock(mn, strIdx, meleeStr, false);
     const critBlock = buildCritBlock(mn, strIdx, procCriticalHitStr, true);
-    const oldCritBlock = buildCritBlock(mn, strIdx, procCriticalHitStr, false);
+
+    // Every block an earlier revision of this patch could have left behind: the unguarded
+    // variant of the current rates, and both variants of every superseded rate set.
+    const staleMeleeBlocks = [
+        buildMeleeHitBlock(mn, strIdx, meleeStr, false),
+        ...LEGACY_RATES.flatMap((rates) => [
+            buildMeleeHitBlock(mn, strIdx, meleeStr, true, rates),
+            buildMeleeHitBlock(mn, strIdx, meleeStr, false, rates),
+        ]),
+    ];
+    const staleCritBlocks = [
+        buildCritBlock(mn, strIdx, procCriticalHitStr, false),
+        ...LEGACY_RATES.flatMap((rates) => [
+            buildCritBlock(mn, strIdx, procCriticalHitStr, true, rates),
+            buildCritBlock(mn, strIdx, procCriticalHitStr, false, rates),
+        ]),
+    ];
+    const staleBlockAt = (code: Buffer, offset: number, blocks: Buffer[]): Buffer | null =>
+        blocks.find(
+            (block) => code.length >= offset + block.length && code.subarray(offset, offset + block.length).equals(block),
+        ) ?? null;
 
     // ---- class_91.method_175: the dispatcher every melee-hit floater goes through ----
     {
@@ -636,14 +673,15 @@ function patchSwf(swfPath: string, verifyOnly: boolean): void {
         }
         const code = ctx.body.subarray(body.codeStart, body.codeStart + body.codeLen);
         const alreadyNew = code.length >= meleeBlock.length && code.subarray(0, meleeBlock.length).equals(meleeBlock);
-        const alreadyOld = !alreadyNew && code.length >= oldMeleeBlock.length && code.subarray(0, oldMeleeBlock.length).equals(oldMeleeBlock);
+        const staleBlock = alreadyNew ? null : staleBlockAt(code, 0, staleMeleeBlocks);
+        const alreadyOld = staleBlock !== null;
         if (alreadyNew) {
             console.log(`${swfPath}: class_91.method_175 already carries the Sentinel melee floater bonus with null guards.`);
         } else if (verifyOnly) {
             throw new PatchError(`${swfPath}: verify failed; the Sentinel melee floater bonus is missing or needs updating.`);
         } else {
-            // Strip the old unguarded block if present, then prepend the new guarded block.
-            const originalCode = alreadyOld ? code.subarray(oldMeleeBlock.length) : code;
+            // Strip the superseded block if present, then prepend the current one.
+            const originalCode = staleBlock ? code.subarray(staleBlock.length) : code;
             const patchedCode = Buffer.concat([meleeBlock, originalCode]);
             patches.push(
                 {
@@ -652,7 +690,7 @@ function patchSwf(swfPath: string, verifyOnly: boolean): void {
                     end: body.codeStart + body.codeLen,
                     data: patchedCode,
                     detail: alreadyOld
-                        ? `replace unguarded Sentinel melee floater bonus with null-guarded version (${meleeBlock.length} bytes)`
+                        ? `replace superseded Sentinel melee floater bonus (${meleeBlock.length} bytes)`
                         : `prepend Sentinel melee floater bonus with null guards (${meleeBlock.length} bytes)`,
                 },
                 {
@@ -664,7 +702,7 @@ function patchSwf(swfPath: string, verifyOnly: boolean): void {
                 },
             );
             if (alreadyOld) {
-                console.log(`${swfPath}: replaced unguarded Sentinel melee floater bonus with null-guarded version in class_91.method_175.`);
+                console.log(`${swfPath}: replaced superseded Sentinel melee floater bonus in class_91.method_175.`);
             } else {
                 console.log(`${swfPath}: prepended Sentinel melee floater bonus with null guards to class_91.method_175 (+${meleeBlock.length} bytes).`);
             }
@@ -685,8 +723,8 @@ function patchSwf(swfPath: string, verifyOnly: boolean): void {
         const instructions = disassemble(code, "CombatState.method_72");
         const alreadyNew =
             code.length >= insertAt + critBlock.length && code.subarray(insertAt, insertAt + critBlock.length).equals(critBlock);
-        const alreadyOld = !alreadyNew &&
-            code.length >= insertAt + oldCritBlock.length && code.subarray(insertAt, insertAt + oldCritBlock.length).equals(oldCritBlock);
+        const staleBlock = alreadyNew ? null : staleBlockAt(code, insertAt, staleCritBlocks);
+        const alreadyOld = staleBlock !== null;
         if (alreadyNew) {
             console.log(`${swfPath}: CombatState.method_72 already carries the Sentinel crit floater bonus with null guards.`);
         } else if (verifyOnly) {
@@ -694,12 +732,12 @@ function patchSwf(swfPath: string, verifyOnly: boolean): void {
         } else {
             // Strip the old unguarded block if present, then insert the new guarded block.
             let patchedCode: Buffer;
-            if (alreadyOld) {
-                // Remove old block, insert new one in its place.
+            if (staleBlock) {
+                // Remove the superseded block, insert the current one in its place.
                 patchedCode = Buffer.concat([
                     code.subarray(0, insertAt),
                     critBlock,
-                    code.subarray(insertAt + oldCritBlock.length),
+                    code.subarray(insertAt + staleBlock.length),
                 ]);
             } else {
                 patchedCode = spliceInsert(code, instructions, insertAt, critBlock);
@@ -711,7 +749,7 @@ function patchSwf(swfPath: string, verifyOnly: boolean): void {
                     end: body.codeStart + body.codeLen,
                     data: patchedCode,
                     detail: alreadyOld
-                        ? `replace unguarded Sentinel crit floater bonus with null-guarded version (${critBlock.length} bytes)`
+                        ? `replace superseded Sentinel crit floater bonus (${critBlock.length} bytes)`
                         : `insert Sentinel crit floater bonus with null guards (${critBlock.length} bytes)`,
                 },
                 {
@@ -723,7 +761,7 @@ function patchSwf(swfPath: string, verifyOnly: boolean): void {
                 },
             );
             if (alreadyOld) {
-                console.log(`${swfPath}: replaced unguarded Sentinel crit floater bonus with null-guarded version in CombatState.method_72.`);
+                console.log(`${swfPath}: replaced superseded Sentinel crit floater bonus in CombatState.method_72.`);
             } else {
                 console.log(`${swfPath}: inserted Sentinel crit floater bonus with null guards into CombatState.method_72 at +${insertAt} (${critBlock.length} bytes).`);
             }
@@ -785,7 +823,7 @@ function parseArgs(argv: string[]): { swfPath: string; verify: boolean } {
                 "Usage:",
                 "  npx ts-node src/server/scripts/patch-dungeonblitz-sentinel-passive-display.ts [--verify] [--swf <path>]",
                 "",
-                "Shows the server-side Sentinel passive (0.3% of max HP + 30% of Defense on",
+                "Shows the server-side Sentinel passive (0.001% of max HP + 0.01% of Defense on",
                 "melee swings) in the client's damage floaters, so Defense charms visibly",
                 "increase the Sentinel's M1 and melee moveset damage (issue #726).",
             ].join("\n"));
