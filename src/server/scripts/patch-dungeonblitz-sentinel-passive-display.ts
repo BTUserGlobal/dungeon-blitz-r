@@ -20,6 +20,20 @@ import {
 } from "./swfPatchUtils";
 
 /**
+ * NOT APPLIED any more -- run with --remove, which is how the shipped SWF is built.
+ *
+ * The premise below is wrong in one specific way that matters: class_91.method_175 is the
+ * combat *log* line, not the damage floater (the floater is Game.method_527, called from
+ * Entity.TakeDamage). So this patch never moved the number the player watches, and once the
+ * server's bonus started arriving as real damage -- a negative 0x78 through the patched
+ * LinkUpdater.method_3000, which the client applies through TakeDamage and therefore draws a
+ * floater for -- the log line would have counted the bonus twice.
+ *
+ * Kept, rather than deleted, for the block builders: --remove needs them to recognise every
+ * shape this patch has ever written into a SWF so it can strip whichever one is present.
+ *
+ * ---
+ *
  * Show the Sentinel passive in the damage floaters (issue #726).
  *
  * The Sentinel passive ("0.1% of your maximum Health is converted into Attack")
@@ -720,7 +734,7 @@ function spliceInsert(code: Buffer, instructions: Instruction[], at: number, dat
     return patched;
 }
 
-function patchSwf(swfPath: string, verifyOnly: boolean): void {
+function patchSwf(swfPath: string, verifyOnly: boolean, remove: boolean = false): void {
     const ctx = parseSwf(swfPath);
     const abc = parseAbc(ctx);
 
@@ -778,7 +792,31 @@ function patchSwf(swfPath: string, verifyOnly: boolean): void {
         const alreadyNew = code.length >= meleeBlock.length && code.subarray(0, meleeBlock.length).equals(meleeBlock);
         const staleBlock = alreadyNew ? null : staleBlockAt(code, 0, staleMeleeBlocks);
         const alreadyOld = staleBlock !== null;
-        if (alreadyNew) {
+        if (remove) {
+            const present = alreadyNew ? meleeBlock : staleBlock;
+            if (!present) {
+                console.log(`${swfPath}: class_91.method_175 carries no bonus block; nothing to remove.`);
+            } else {
+                const patchedCode = code.subarray(present.length);
+                patches.push(
+                    {
+                        key: "class_91.method_175.code",
+                        start: body.codeStart,
+                        end: body.codeStart + body.codeLen,
+                        data: patchedCode,
+                        detail: `remove the Sentinel combat-log bonus (${present.length} bytes)`,
+                    },
+                    {
+                        key: "class_91.method_175.codeLen",
+                        start: body.codeLenPos,
+                        end: body.codeStart,
+                        data: writeU30(patchedCode.length),
+                        detail: `update class_91.method_175 code length (${body.codeLen} -> ${patchedCode.length})`,
+                    },
+                );
+                console.log(`${swfPath}: removed the Sentinel bonus block from class_91.method_175.`);
+            }
+        } else if (alreadyNew) {
             console.log(`${swfPath}: class_91.method_175 already carries the Sentinel melee floater bonus with null guards.`);
         } else if (verifyOnly) {
             throw new PatchError(`${swfPath}: verify failed; the Sentinel melee floater bonus is missing or needs updating.`);
@@ -828,7 +866,31 @@ function patchSwf(swfPath: string, verifyOnly: boolean): void {
             code.length >= insertAt + critBlock.length && code.subarray(insertAt, insertAt + critBlock.length).equals(critBlock);
         const staleBlock = alreadyNew ? null : staleBlockAt(code, insertAt, staleCritBlocks);
         const alreadyOld = staleBlock !== null;
-        if (alreadyNew) {
+        if (remove) {
+            const present = alreadyNew ? critBlock : staleBlock;
+            if (!present) {
+                console.log(`${swfPath}: CombatState.method_72 carries no bonus block; nothing to remove.`);
+            } else {
+                const patchedCode = Buffer.concat([code.subarray(0, insertAt), code.subarray(insertAt + present.length)]);
+                patches.push(
+                    {
+                        key: "CombatState.method_72.code",
+                        start: body.codeStart,
+                        end: body.codeStart + body.codeLen,
+                        data: patchedCode,
+                        detail: `remove the Sentinel crit bonus (${present.length} bytes)`,
+                    },
+                    {
+                        key: "CombatState.method_72.codeLen",
+                        start: body.codeLenPos,
+                        end: body.codeStart,
+                        data: writeU30(patchedCode.length),
+                        detail: `update CombatState.method_72 code length (${body.codeLen} -> ${patchedCode.length})`,
+                    },
+                );
+                console.log(`${swfPath}: removed the Sentinel bonus block from CombatState.method_72.`);
+            }
+        } else if (alreadyNew) {
             console.log(`${swfPath}: CombatState.method_72 already carries the Sentinel crit floater bonus with null guards.`);
         } else if (verifyOnly) {
             throw new PatchError(`${swfPath}: verify failed; the Sentinel crit floater bonus is missing or needs updating.`);
@@ -908,9 +970,10 @@ function clientRevIsCurrent(swfPath: string): boolean {
 
 // ---- main ------------------------------------------------------------------
 
-function parseArgs(argv: string[]): { swfPath: string; verify: boolean } {
+function parseArgs(argv: string[]): { swfPath: string; verify: boolean; remove: boolean } {
     let swfPath = DEFAULT_SWF;
     let verify = false;
+    let remove = false;
     for (let index = 2; index < argv.length; index += 1) {
         const arg = argv[index];
         if (arg === "--swf" || arg === "-s") {
@@ -921,33 +984,41 @@ function parseArgs(argv: string[]): { swfPath: string; verify: boolean } {
             verify = true;
             continue;
         }
+        if (arg === "--remove" || arg === "--undo") {
+            remove = true;
+            continue;
+        }
         if (arg === "--help" || arg === "-h") {
             console.log([
                 "Usage:",
-                "  npx ts-node src/server/scripts/patch-dungeonblitz-sentinel-passive-display.ts [--verify] [--swf <path>]",
+                "  npx ts-node src/server/scripts/patch-dungeonblitz-sentinel-passive-display.ts [--verify|--remove] [--swf <path>]",
                 "",
-                "Shows the server-side Sentinel passive (0.1% of max HP converted into Attack)",
-                "in the client's damage floaters, so stacking Health visibly",
-                "increases the Sentinel's damage on every power (issue #726).",
+                "Adds the Sentinel passive (0.1% of max HP converted into Attack) to the number",
+                "class_91.method_175 prints. That site turned out to be the combat log, not the",
+                "damage floater, and the real bonus now arrives as server-applied damage -- so",
+                "this patch double-counts and --remove takes it back out (issue #726).",
             ].join("\n"));
             process.exit(0);
         }
         throw new PatchError(`Unknown argument: ${arg}`);
     }
-    return { swfPath, verify };
+    if (verify && remove) {
+        throw new PatchError("--verify and --remove are mutually exclusive.");
+    }
+    return { swfPath, verify, remove };
 }
 
 function main(): number {
-    const { swfPath, verify } = parseArgs(process.argv);
+    const { swfPath, verify, remove } = parseArgs(process.argv);
     try {
-        patchSwf(swfPath, verify);
+        patchSwf(swfPath, verify, remove);
         if (verify && !clientRevIsCurrent(swfPath)) {
             throw new PatchError(
                 "index.html clientrev does not match the SWF on disk, so players load a cached " +
                 "copy and none of the SWF patches take effect. Re-run this script without --verify.",
             );
         }
-        console.log(verify ? "Sentinel passive display patch present." : "Sentinel passive display patch applied.");
+        console.log(verify ? "Sentinel passive display patch present." : remove ? "Sentinel passive display patch removed." : "Sentinel passive display patch applied.");
         return 0;
     } catch (error) {
         const message = error instanceof Error ? error.message : String(error);

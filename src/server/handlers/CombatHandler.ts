@@ -4225,8 +4225,20 @@ export class CombatHandler {
             return;
         }
 
+        // Damage never goes back to the player who is taking it.
+        //
+        // 0x78 used to discard every negative delta at the client's door -- method_3000 opened
+        // with `if (!ent || amount <= 0) return` -- so nothing here ever applied damage to
+        // anybody. patch-dungeonblitz-charregen-damage-channel.ts removes that gate, which
+        // makes this line live for the first time.
+        //
+        // For the other members that is the point: their screen learns the victim's new
+        // health. For the victim it is a second application of a hit their own client already
+        // ran, so they are excluded.
+        const targetInclusion = delta < 0 ? false : includeTarget;
+
         const payload = CombatHandler.buildHpDeltaPayload(targetSession.clientEntID, delta);
-        CombatHandler.broadcastToCombatRoom(targetSession, CombatHandler.CLIENT_HEAL_PACKET_ID, payload, includeTarget, [targetSession.clientEntID]);
+        CombatHandler.broadcastToCombatRoom(targetSession, CombatHandler.CLIENT_HEAL_PACKET_ID, payload, targetInclusion, [targetSession.clientEntID]);
     }
 
     private static broadcastPlayerState(targetSession: Client, entState: number, roomScoped: boolean = false): void {
@@ -6048,6 +6060,37 @@ export class CombatHandler {
                 -CombatHandler.clampRelayPowerHitDamage(packetDamage),
                 -displayRelayDamage
             );
+        } else if (
+            !serverAuthorityNpcResolution &&
+            isPlayerSource &&
+            sourceSession === client &&
+            targetEntity &&
+            !targetEntity.isPlayer &&
+            !targetSession &&
+            damage > packetDamage
+        ) {
+            // The third kind of hostile: neither party-shared (converge, above) nor server
+            // authoritative (absolute HP push, below). On those levels the attacker's own
+            // client owns the body's health and has already applied exactly the damage the
+            // packet carried; nothing ever tells it about the server's rewrite. The passives
+            // were real in the server's records and absent from the fight -- the enemy died on
+            // the client's unboosted count -- which is what "the Paladin passives do nothing"
+            // looks like from inside the game.
+            //
+            // The leftover goes to the attacker alone, over the same negative-0x78 channel
+            // converge uses (live damage since patch-dungeonblitz-charregen-damage-channel).
+            // Clamped to what the server actually applied so a nearly-dead target cannot be
+            // over-corrected.
+            const rewriteDelta = Math.max(
+                0,
+                Math.round(Math.min(damage - packetDamage, CombatHandler.clampRelayPowerHitDamage(relayDamage)))
+            );
+            if (rewriteDelta > 0 && targetId > 0) {
+                client.send(
+                    CombatHandler.CLIENT_HEAL_PACKET_ID,
+                    CombatHandler.buildHpDeltaPayload(targetId, -rewriteDelta)
+                );
+            }
         }
         if (serverAuthorityNpcResolution?.entity) {
             CombatHandler.rememberServerAuthorityProxyHpApply(
