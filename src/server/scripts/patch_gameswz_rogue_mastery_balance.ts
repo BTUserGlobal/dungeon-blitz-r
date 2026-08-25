@@ -321,10 +321,10 @@ const VIPERBLADE_BUFFS = new Map<string, string>([
 
 // The two Paladin discipline passives' prose, in one place: the sentence is both appended to
 // the signature power's description below and used as the rewrite target for every earlier
-// wording in DESCRIPTION_REWRITES. The rates must match CombatHandler.SENTINEL_MAX_HP_RATE /
-// SENTINEL_ARMOR_RATE and JUSTICAR_EXPERTISE_TO_ATTACK_RATE.
+// wording in DESCRIPTION_REWRITES. The rates must match CombatHandler.SENTINEL_MAX_HP_TO_ATTACK_RATE
+// and JUSTICAR_EXPERTISE_TO_ATTACK_RATE.
 const SENTINEL_PASSIVE_SENTENCE =
-  "Sentinel passive: your melee attacks also strike for 0.001% of your maximum Health and 0.01% of your Defense.";
+  "Sentinel passive: 0.1% of your maximum Health is added to your Attack.";
 const JUSTICAR_PASSIVE_SENTENCE = "Justicar passive: 5% of your Expertise is added to your Attack.";
 
 const SIGNATURE_DESCRIPTIONS = new Map<string, [string, string]>([
@@ -552,6 +552,13 @@ const TEXT_MIGRATIONS: Array<{ power: RegExp; from: string; to: string }> = [
     // The 0.3% / 30% pass, superseded by the current rates.
     power: /^ConcussionBolt\d*$/,
     from: "Sentinel passive: your melee attacks also strike for 0.3% of your maximum Health and 30% of your Defense.",
+    to: SENTINEL_PASSIVE_SENTENCE,
+  },
+  {
+    // The 0.001% / 0.01% pass: measured at 1 damage a swing, and the last of the flat
+    // melee-only adds -- the passive is a conversion into Attack now.
+    power: /^ConcussionBolt\d*$/,
+    from: "Sentinel passive: your melee attacks also strike for 0.001% of your maximum Health and 0.01% of your Defense.",
     to: SENTINEL_PASSIVE_SENTENCE,
   },
   {

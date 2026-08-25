@@ -1,27 +1,30 @@
 /**
- * Regression test for the Sentinel passive (issue #726).
+ * Regression test for the Sentinel passive (issues #670, #726).
  *
- * The passive -- "your melee attacks also strike for 0.001% of your maximum Health
- * and 0.01% of your Defense" -- is applied server-side on every melee hit
- * (CombatHandler.getSentinelMaxHpBonus). The Defense term reads the player's
- * declared armorClass from packet 0xFC, which is exactly the channel Defense
- * charms act through: the client folds each charm's ArmorBonus into Entity.armorClass,
- * sends it, and the server turns a share of it into bonus damage.
+ * The passive -- "0.1% of your maximum Health is converted into Attack" -- is applied
+ * server-side on every hit a Sentinel lands on a hostile
+ * (CombatHandler.getSentinelMaxHpBonus). It is a stat conversion, not a flat per-hit
+ * add: Attack is the client's number (it reports it in packet 0xFC as meleeDamage) and
+ * a hit is the power's BaseDamageMult times Attack, so the hit is multiplied by
+ * (rate * maxHP) / Attack. That lands the number a bigger Attack would have produced,
+ * and it carries each power's own multiplier the way a stat does.
  *
- * This test locks in that chain so a future change cannot silently detach the
- * passive from Defense again: the rates, the melee power list, the class gate,
- * the old-client zero-Defense fallback, and what a Defense charm is worth at the
- * current rate. At 0.01% that is nothing a player can see -- an Onyx10's +28
- * Defense is 0.0028 damage, and the armor term itself rounds to zero below 5,000
- * Defense -- so the charm assertions below check the rate arithmetic, not a
- * visible gain.
+ * What this locks in: the rate, the class gate, that every power is covered rather than
+ * a melee subset, that the bonus scales with the power's multiplier, and where Attack is
+ * read from. Attack lives on the player's entity records, and those are rebuilt on every
+ * level change, door hand-off and respawn -- so a hit can arrive while both copies are
+ * fresh objects with no stats on them. CommandHandler also writes it onto the session
+ * (authoritativeAttack), which outlives that, and the conversion falls back to it.
+ *
+ * Earlier shapes of this passive, for whoever reads the git history: a flat add on
+ * ConcussionBolt, then a flat add on the six weapon melee swings plus a Defense term.
+ * Both are gone -- "converted into attack" names one stat and no subset of powers.
  *
  * The display twin of this test is the client patch
- * patch-dungeonblitz-sentinel-passive-display.ts, which shows the same bonus in
- * the damage floaters; the rates here and the helper there must agree.
+ * patch-dungeonblitz-sentinel-passive-display.ts, which shows the same bonus in the
+ * damage floaters; the rate and the formula there must agree with the ones here.
  */
 import * as path from 'path';
-import * as fs from 'fs';
 import { CombatHandler } from '../handlers/CombatHandler';
 import { GameData } from '../core/GameData';
 import { LevelConfig } from '../core/LevelConfig';
@@ -31,114 +34,94 @@ const dataDir = path.resolve(__dirname, '..', 'data');
 LevelConfig.load(dataDir);
 GameData.load(dataDir);
 
-const XML = path.resolve(__dirname, '..', '..', 'client', 'content', 'xml', 'PlayerPowerTypes.xml');
+// The level-50 Paladin reference numbers the passive is measured against: about 122k max
+// HP against a basic swing of 5,264, which is BaseDamageMult 1.0 times Attack.
+const MAX_HP = 122_000;
+const ATTACK = 5_264;
+const HIT = 5_264;
 
-function powerIdByName(name: string): number {
-    const block = fs.readFileSync(XML, 'utf8').match(new RegExp(`<Power PowerName="${name}">[\\s\\S]*?<\\/Power>`));
-    const id = Number(block?.[0]?.match(/<PowerID>([^<]*)<\/PowerID>/)?.[1] ?? NaN);
-    if (!Number.isFinite(id) || id <= 0) {
-        throw new Error(`PlayerPowerTypes.xml has no PowerID for ${name}`);
-    }
-    return id;
+interface SessionOptions {
+    masterClass?: number;
+    maxHp?: number;
+    entityStats?: boolean;
+    sessionStats?: boolean;
 }
 
-const SF_MELEE_ID = powerIdByName('SFMelee1');
-const SF_COMBO_ID = powerIdByName('SFMeleeCombo1');
-const SWORD_MELEE_ID = powerIdByName('SwordMelee');
-const PUNCH_MELEE_ID = powerIdByName('PunchMelee');
-const SF_RANGED_ID = powerIdByName('SFRanged1');
-
-// The level-50 Paladin reference numbers the passive was tuned against.
-const MAX_HP = 122_000;
-const BASE_ARMOR = 1_680;
-const ONYX10_ARMOR_BONUS = 28;
-
-function sentinelSession(armorClass: number, masterClass: number = MasterClassID.Sentinel): any {
+function sentinelSession({
+    masterClass = MasterClassID.Sentinel,
+    maxHp = MAX_HP,
+    entityStats = true,
+    sessionStats = true
+}: SessionOptions = {}): any {
+    const localEntity: any = { id: 5 };
+    if (entityStats) {
+        localEntity.meleeDamage = ATTACK;
+    }
     return {
-        character: { MasterClass: masterClass, CurrentLevel: { name: 'AC_Mission1', x: 0, y: 0 } },
-        authoritativeMaxHp: MAX_HP,
-        authoritativeArmorClass: armorClass
+        token: 'sentinel-test',
+        character: { name: 'Testinel', MasterClass: masterClass, CurrentLevel: { name: 'AC_Mission1', x: 0, y: 0 } },
+        clientEntID: 5,
+        entities: new Map<number, any>([[5, localEntity]]),
+        authoritativeMaxHp: maxHp,
+        authoritativeAttack: sessionStats ? ATTACK : 0,
+        authoritativeExpertise: 0
     };
 }
 
-const getBonus = (session: any, powerId: number, damage: number): number =>
-    (CombatHandler as any).getSentinelMaxHpBonus(session, powerId, damage) as number;
+const getBonus = (session: any, sourceEntity: any, damage: number): number =>
+    (CombatHandler as any).getSentinelMaxHpBonus(session, sourceEntity, damage) as number;
 
-const meleePowerIds: Set<number> = (CombatHandler as any).getSentinelMeleePowerIds();
+const expected = Math.round(HIT * 0.001 * (MAX_HP / ATTACK));
 
 const assertions: Array<[string, () => boolean]> = [
     [
-        'the max HP rate is 0.001%',
-        () => (CombatHandler as any).SENTINEL_MAX_HP_RATE === 0.00001
+        'the max-HP-to-Attack rate is 0.1%',
+        () => (CombatHandler as any).SENTINEL_MAX_HP_TO_ATTACK_RATE === 0.001
     ],
     [
-        'the Defense rate is 0.01%',
-        () => (CombatHandler as any).SENTINEL_ARMOR_RATE === 0.0001
+        'a basic swing converts 0.1% of max HP into Attack',
+        () => getBonus(sentinelSession(), { meleeDamage: ATTACK }, HIT) === expected
     ],
     [
-        'the melee power set resolves from PlayerPowerTypes.xml',
-        () => meleePowerIds.size > 0
+        'the reference numbers put that at 122 damage on a 5,264 swing',
+        () => expected === 122
     ],
     [
-        'Sentinel Form melee (SFMelee) is covered',
-        () => meleePowerIds.has(SF_MELEE_ID)
+        'the bonus scales with the power multiplier, the way Attack does',
+        () => getBonus(sentinelSession(), { meleeDamage: ATTACK }, HIT * 3) === 3 * expected
     ],
     [
-        'Sentinel Form combo (SFMeleeCombo) is covered',
-        () => meleePowerIds.has(SF_COMBO_ID)
+        'more max HP is more damage, point for point',
+        () => getBonus(sentinelSession({ maxHp: MAX_HP + 10_000 }), { meleeDamage: ATTACK }, HIT)
+            === Math.round(HIT * 0.001 * ((MAX_HP + 10_000) / ATTACK))
     ],
     [
-        'the weapon melee swing (SwordMelee) is covered',
-        () => meleePowerIds.has(SWORD_MELEE_ID)
+        'Attack from the session covers a hit whose entity copies are blank',
+        () => getBonus(sentinelSession({ entityStats: false }), {}, HIT) === expected
     ],
     [
-        'the unarmed swing (PunchMelee) is covered',
-        () => meleePowerIds.has(PUNCH_MELEE_ID)
+        'a Sentinel who never sent 0xFC gets nothing (and no NaN)',
+        () => getBonus(sentinelSession({ entityStats: false, sessionStats: false }), {}, HIT) === 0
     ],
     [
-        'the Sentinel ranged attack (SFRanged) is not covered',
-        () => !meleePowerIds.has(SF_RANGED_ID)
+        'a zero max HP pays nothing rather than dividing by it',
+        () => getBonus(sentinelSession({ maxHp: 0 }), { meleeDamage: ATTACK }, HIT) === 0
     ],
     [
-        'the passive hits for 0.001% of max HP plus 0.01% of Defense',
-        () => getBonus(sentinelSession(BASE_ARMOR), SF_MELEE_ID, 5_264)
-            === Math.round(0.00001 * MAX_HP) + Math.round(0.0001 * BASE_ARMOR)
+        'a Justicar gets nothing from the Sentinel passive',
+        () => getBonus(sentinelSession({ masterClass: MasterClassID.Justicar }), { meleeDamage: ATTACK }, HIT) === 0
     ],
     [
-        'an Onyx10 Defense charm (+28 Defense) moves the armor term by 0.01% of 28',
-        () => {
-            const without = getBonus(sentinelSession(BASE_ARMOR), SF_MELEE_ID, 5_264);
-            const withCharm = getBonus(sentinelSession(BASE_ARMOR + ONYX10_ARMOR_BONUS), SF_MELEE_ID, 5_264);
-            return withCharm - without === Math.round(0.0001 * ONYX10_ARMOR_BONUS);
-        }
+        'a Templar gets nothing from the Sentinel passive',
+        () => getBonus(sentinelSession({ masterClass: MasterClassID.Templar }), { meleeDamage: ATTACK }, HIT) === 0
     ],
     [
-        'Defense scales the passive point for point at 0.01%',
-        () => {
-            const low = getBonus(sentinelSession(1_000), SF_MELEE_ID, 5_264);
-            const high = getBonus(sentinelSession(1_100), SF_MELEE_ID, 5_264);
-            return high - low === Math.round(0.0001 * 100);
-        }
-    ],
-    [
-        'a Justicar gets nothing from the same melee swing',
-        () => getBonus(sentinelSession(BASE_ARMOR, MasterClassID.Justicar), SWORD_MELEE_ID, 5_264) === 0
-    ],
-    [
-        'a Templar gets nothing from the same melee swing',
-        () => getBonus(sentinelSession(BASE_ARMOR, MasterClassID.Templar), SWORD_MELEE_ID, 5_264) === 0
-    ],
-    [
-        'a Sentinel ranged bolt gets no melee passive',
-        () => getBonus(sentinelSession(BASE_ARMOR), SF_RANGED_ID, 5_264) === 0
-    ],
-    [
-        'a zero declared Defense (old client) keeps the max HP half only',
-        () => getBonus(sentinelSession(0), SF_MELEE_ID, 5_264) === Math.round(0.00001 * MAX_HP)
+        'a player with no discipline gets nothing',
+        () => getBonus(sentinelSession({ masterClass: MasterClassID.None }), { meleeDamage: ATTACK }, HIT) === 0
     ],
     [
         'a non-damaging hit gets no passive',
-        () => getBonus(sentinelSession(BASE_ARMOR), SF_MELEE_ID, 0) === 0
+        () => getBonus(sentinelSession(), { meleeDamage: ATTACK }, 0) === 0
     ]
 ];
 

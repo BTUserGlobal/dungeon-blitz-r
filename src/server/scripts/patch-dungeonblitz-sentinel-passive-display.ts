@@ -22,27 +22,29 @@ import {
 /**
  * Show the Sentinel passive in the damage floaters (issue #726).
  *
- * The Sentinel passive ("your melee attacks also strike for 0.001% of your maximum
- * Health and 0.01% of your Defense") lives on the server: CombatHandler adds
- * getSentinelMaxHpBonus to every melee hit, because the server is the only side
- * that can tell a Sentinel from a Justicar or Templar by MasterClass. That works,
- * but the client draws its own floating damage numbers from the hits it computed
- * locally, before the server's bonus lands -- so equipping a Defense charm moved
- * the hit by a share of the charm's Defense and the player could never see it. The
- * passive read as doing nothing at all.
+ * The Sentinel passive ("0.1% of your maximum Health is converted into Attack")
+ * lives on the server: CombatHandler adds getSentinelMaxHpBonus to every hit,
+ * because the server is the only side that can tell a Sentinel from a Justicar or
+ * Templar by MasterClass. That works, but the client draws its own floating damage
+ * numbers from the hits it computed locally, before the server's bonus lands -- so
+ * more max Health moved the real hit and the player could never see it. The passive
+ * read as doing nothing at all.
  *
  * This patch shows the bonus where the player looks: the damage floaters. The
  * client's own numbers are display-only here -- the actual damage application
  * stays server-side, so there is no double counting and an older cached client
  * simply keeps today's behavior.
  *
- *   - The computation mirrors CombatHandler.SENTINEL_MAX_HP_RATE /
- *     SENTINEL_ARMOR_RATE (0.00001 / 0.0001) and the SENTINEL_MELEE_POWER_NAMES set,
- *     using maxHP / 1000 / 100 and armorClass / 10000 so no double constants are
- *     needed. Keep them in lockstep or the floater and the health bar disagree.
- *   - The MasterClass check is the same boundary the server uses: without it,
- *     SwordMelee/MaceMelee/AxeMelee/PunchMelee would hand the bonus to every
- *     Justicar and Templar, not just Sentinels.
+ *   - The computation mirrors CombatHandler.SENTINEL_MAX_HP_TO_ATTACK_RATE:
+ *     hit * maxHP / 1000 / meleeDamage, integer constants only, so no double needs
+ *     to enter the pool. Keep it in lockstep with the server or the floater and the
+ *     health bar disagree.
+ *   - It is a conversion into Attack, so there is no power gate: it rides every
+ *     cast, and each power's own multiplier is already inside the hit being scaled.
+ *   - The MasterClass check is the same boundary the server uses -- these floater
+ *     sites are shared by the whole class.
+ *   - meleeDamage (Attack) is the divisor, so a zero Attack is gated out rather
+ *     than dividing by it and printing NaN in the floater.
  *
  * Mechanics: two self-contained blocks of raw AVM2 bytecode are inserted with no
  * FFDec recompile, because recompiling CombatState (or any shared class) drifts
@@ -52,11 +54,10 @@ import {
  * artifacts (e.g. the Demon Maligner guard duplicating nine times). This is the
  * same route those patches take, and it keeps every other patch byte-identical.
  *
- *   1. class_91.method_175 (Game.var_172, the dispatcher every melee-hit floater
- *      goes through -- CombatState.method_1192's impact number and
- *      Entity.TakeDamage's hit both call it): prepend a block that adds the
- *      bonus to param4 when param1.basePowerName is a melee power and param2
- *      (the attacker) is a Sentinel.
+ *   1. class_91.method_175 (Game.var_172, the dispatcher every hit floater goes
+ *      through -- CombatState.method_1192's impact number and Entity.TakeDamage's
+ *      hit both call it): prepend a block that adds the bonus to param4 when
+ *      param2 (the attacker) is a Sentinel.
  *   2. CombatState.method_72 (the crit / proc floater renderer): insert a block
  *      after the obfuscator's local-declaration prologue that adds the bonus to
  *      param4 when param1 is ProcCriticalHit and this.var_3 (the player) is a
@@ -81,11 +82,9 @@ const DEFAULT_SWF = path.resolve(
 );
 const INDEX_HTML = path.resolve(__dirname, "..", "..", "client", "content", "localhost", "index.html");
 
-// Must agree with CombatHandler.SENTINEL_MAX_HP_RATE and SENTINEL_ARMOR_RATE:
-// 0.001% of max HP and 0.01% of Defense. Expressed as integer ratios so the block only
-// needs pushshort operands. The denominators are emitted as pushshort
-// operands, whose value must stay inside a signed 16-bit range, so 100000 is emitted as
-// two successive divides (1000 then 100) rather than one out-of-range constant.
+// The shape the superseded flat-add versions used: a numerator and a list of denominators,
+// each emitted as a pushshort whose operand must stay inside a signed 16-bit range -- hence a
+// list, so a denominator above 32767 became successive divides.
 interface Rates {
     maxHpNum: number;
     maxHpDen: number[];
@@ -93,21 +92,28 @@ interface Rates {
     armorDen: number[];
 }
 
-const RATES: Rates = { maxHpNum: 1, maxHpDen: [1000, 100], armorNum: 1, armorDen: [10000] };
+// 0.1%, as a divisor: bonus = hit * maxHP / 1000 / Attack.
+const MAX_HP_DEN = 1000;
 
-// Rate sets this patch has shipped before. A SWF patched by an earlier revision carries a
-// block built from one of these, and it has to be stripped rather than prepended to -- the
-// blocks are prefix-matched to decide "already applied", so a rate change that is not listed
-// here would leave the old block in place and add the new one on top of it, doubling the
-// floater bonus. Both null-guard variants of each set are checked.
+// Rate sets the superseded flat-add form of this patch shipped with. A SWF patched by an
+// earlier revision carries a block built from one of these, and it has to be stripped rather
+// than prepended to -- the blocks are prefix-matched to decide "already applied", so a form or
+// rate change that is not listed here would leave the old block in place and add the new one
+// on top of it, doubling the floater bonus. Both null-guard variants of each set are checked.
 const LEGACY_RATES: Rates[] = [
+    // 0.001% of max HP + 0.01% of Defense.
+    { maxHpNum: 1, maxHpDen: [1000, 100], armorNum: 1, armorDen: [10000] },
+    // 0.01% of max HP + 0.1% of Defense.
+    { maxHpNum: 1, maxHpDen: [10000], armorNum: 1, armorDen: [1000] },
+    // 0.1% of max HP + 0.1% of Defense.
+    { maxHpNum: 1, maxHpDen: [1000], armorNum: 1, armorDen: [1000] },
     // 0.3% of max HP + 30% of Defense.
     { maxHpNum: 3, maxHpDen: [1000], armorNum: 3, armorDen: [10] },
 ];
 
-// Must agree with CombatHandler.SENTINEL_MELEE_POWER_NAMES (the server matches
-// rank-suffixed variants too, but basePowerName is the base name on the client,
-// so the six bases cover every rank).
+// The power names the superseded melee-only form gated on. They are still appended to the
+// string pool (a pool entry is cheap and already present in every patched SWF) because the
+// legacy blocks have to be byte-reproducible to be recognised and stripped.
 const MELEE_POWER_NAMES = ["SwordMelee", "MaceMelee", "AxeMelee", "PunchMelee", "SFMelee", "SFMeleeCombo"];
 
 const OP = {
@@ -378,6 +384,7 @@ interface Mn {
     basePowerName: number;
     mMasterClass: number;
     maxHP: number;
+    meleeDamage: number;
     armorClass: number;
     var_3: number;
     Math: number;
@@ -385,7 +392,7 @@ interface Mn {
 }
 
 function resolveMultinames(abc: ReturnType<typeof parseAbc>): Mn {
-    const out: Mn = { basePowerName: -1, mMasterClass: -1, maxHP: -1, armorClass: -1, var_3: -1, Math: -1, round: -1 };
+    const out: Mn = { basePowerName: -1, mMasterClass: -1, maxHP: -1, meleeDamage: -1, armorClass: -1, var_3: -1, Math: -1, round: -1 };
     for (const key of Object.keys(out) as Array<keyof Mn>) {
         const idx = abc.multinameNames.indexOf(key);
         if (idx < 0) {
@@ -400,11 +407,12 @@ const divideBy = (denominators: number[]): Emitted[] =>
     denominators.flatMap((den) => [pushShort(den), { opcode: OP.divide, pop: 2, push: 1 } as Emitted]);
 
 /**
- * The shared arithmetic: Math.round(1 * ent.maxHP / 1000 / 100) + Math.round(1 * ent.armorClass / 10000),
- * where `entity` pushes the attacker Entity (param2 for the melee floater, this.var_3 for the
- * crit floater). Leaves the bonus on the stack.
+ * The arithmetic every superseded version of this patch used: a flat
+ * Math.round(a * ent.maxHP / d) + Math.round(b * ent.armorClass / d), with `entity` pushing
+ * the attacker. Kept only so the blocks built from it can be recognised and stripped out of
+ * an already-patched SWF -- see LEGACY_RATES and staleBlockAt.
  */
-function computeBonus(mn: Mn, entity: Emitted[], rates: Rates = RATES): Emitted[] {
+function legacyComputeBonus(mn: Mn, entity: Emitted[], rates: Rates): Emitted[] {
     return [
         getLex(mn.Math),
         { opcode: OP.pushbyte, operands: [["s8", rates.maxHpNum]], push: 1 },
@@ -428,7 +436,7 @@ function computeBonus(mn: Mn, entity: Emitted[], rates: Rates = RATES): Emitted[
  * param4 += bonus when param4 != 0, param1.basePowerName is a melee power and
  * param2 (the attacker) is a Sentinel. Entry/exit stack 0, uses only locals 1/2/4.
  */
-function buildMeleeHitBlock(mn: Mn, strIdx: Record<string, number>, meleeStr: number[], nullGuards: boolean = true, rates: Rates = RATES): Buffer {
+function buildLegacyMeleeHitBlock(mn: Mn, strIdx: Record<string, number>, meleeStr: number[], nullGuards: boolean, rates: Rates): Buffer {
     const program: Emitted[] = [
         getlocal(4),
         { opcode: 0x2a, pop: 1, push: 2 }, // dup
@@ -476,7 +484,7 @@ function buildMeleeHitBlock(mn: Mn, strIdx: Record<string, number>, meleeStr: nu
         get(mn.mMasterClass),
         pushStr(strIdx.Sentinel),
         { opcode: OP.ifne, branchTo: "notSentinel", pop: 2 },
-        ...computeBonus(mn, [getlocal(2)], rates),
+        ...legacyComputeBonus(mn, [getlocal(2)], rates),
         { opcode: OP.jump, branchTo: "done" },
         { label: "notSentinel" },
         { opcode: OP.pushbyte, operands: [["s8", 0]], push: 1 },
@@ -496,7 +504,7 @@ function buildMeleeHitBlock(mn: Mn, strIdx: Record<string, number>, meleeStr: nu
  * param4 += bonus when param4 != 0, param1 is ProcCriticalHit and this.var_3
  * (the player) is a Sentinel. Entry/exit stack 0, uses only locals 1/4.
  */
-function buildCritBlock(mn: Mn, strIdx: Record<string, number>, procCriticalHitStr: number, nullGuards: boolean = true, rates: Rates = RATES): Buffer {
+function buildLegacyCritBlock(mn: Mn, strIdx: Record<string, number>, procCriticalHitStr: number, nullGuards: boolean, rates: Rates): Buffer {
     const entity: Emitted[] = [getlocal(0), get(mn.var_3)];
     const program: Emitted[] = [
         getlocal(4),
@@ -532,7 +540,7 @@ function buildCritBlock(mn: Mn, strIdx: Record<string, number>, procCriticalHitS
         get(mn.mMasterClass),
         pushStr(strIdx.Sentinel),
         { opcode: OP.ifne, branchTo: "notSentinel", pop: 2 },
-        ...computeBonus(mn, entity, rates),
+        ...legacyComputeBonus(mn, entity, rates),
         { opcode: OP.jump, branchTo: "done" },
         { label: "notProc" },
         { opcode: OP.pushbyte, operands: [["s8", 0]], push: 1 },
@@ -549,6 +557,107 @@ function buildCritBlock(mn: Mn, strIdx: Record<string, number>, procCriticalHitS
         setlocal(4),
     );
     return assemble(program);
+}
+
+/**
+ * The current arithmetic: Math.round(param4 * ent.maxHP / MAX_HP_DEN / ent.meleeDamage),
+ * i.e. the hit re-scaled as though Attack were larger by 0.1% of max Health. `entity` pushes
+ * the attacker Entity (param2 for the melee floater, this.var_3 for the crit floater), and
+ * param4 is the damage the client just computed. Leaves the bonus on the stack.
+ *
+ * meleeDamage is Attack. It is a divisor, so a zero would put Infinity (or NaN) into the
+ * floater; the callers guard on it before reaching here.
+ */
+function computeConversionBonus(mn: Mn, entity: Emitted[]): Emitted[] {
+    return [
+        getLex(mn.Math),
+        getlocal(4),
+        ...entity,
+        get(mn.maxHP),
+        { opcode: OP.multiply, pop: 2, push: 1 },
+        pushShort(MAX_HP_DEN),
+        { opcode: OP.divide, pop: 2, push: 1 },
+        ...entity,
+        get(mn.meleeDamage),
+        { opcode: OP.divide, pop: 2, push: 1 },
+        callProp(mn.round, 1),
+    ];
+}
+
+/**
+ * param4 += bonus when param4 != 0 and param2 (the attacker) is a Sentinel with a non-zero
+ * Attack. Entry/exit stack 0, uses only locals 2/4.
+ *
+ * There is no power gate any more: the passive is a conversion into Attack, so it rides
+ * everything the character casts, exactly as the server applies it.
+ */
+function buildMeleeHitBlock(mn: Mn, sentinelStr: number): Buffer {
+    const entity: Emitted[] = [getlocal(2)];
+    return assemble([
+        getlocal(4),
+        { opcode: 0x2a, pop: 1, push: 2 }, // dup
+        { opcode: OP.pushbyte, operands: [["s8", 0]], push: 1 },
+        { opcode: OP.ifne, branchTo: "compute", pop: 2 },
+        { opcode: OP.pushbyte, operands: [["s8", 0]], push: 1 },
+        { opcode: OP.jump, branchTo: "done" },
+        { label: "compute" },
+        // null attacker, wrong discipline, or an Attack of zero: add nothing.
+        ...entity,
+        { opcode: OP.iffalse, branchTo: "skip", pop: 1 },
+        ...entity,
+        get(mn.mMasterClass),
+        pushStr(sentinelStr),
+        { opcode: OP.ifne, branchTo: "skip", pop: 2 },
+        ...entity,
+        get(mn.meleeDamage),
+        { opcode: OP.iffalse, branchTo: "skip", pop: 1 },
+        ...computeConversionBonus(mn, entity),
+        { opcode: OP.jump, branchTo: "done" },
+        { label: "skip" },
+        { opcode: OP.pushbyte, operands: [["s8", 0]], push: 1 },
+        { label: "done" },
+        { opcode: OP.add, pop: 2, push: 1 },
+        setlocal(4),
+    ]);
+}
+
+/**
+ * param4 += bonus when param4 != 0, param1 is ProcCriticalHit and this.var_3 (the player) is
+ * a Sentinel with a non-zero Attack. Entry/exit stack 0, uses only locals 0/1/4.
+ */
+function buildCritBlock(mn: Mn, sentinelStr: number, procCriticalHitStr: number): Buffer {
+    const entity: Emitted[] = [getlocal(0), get(mn.var_3)];
+    return assemble([
+        getlocal(4),
+        { opcode: 0x2a, pop: 1, push: 2 }, // dup
+        { opcode: OP.pushbyte, operands: [["s8", 0]], push: 1 },
+        { opcode: OP.ifne, branchTo: "compute", pop: 2 },
+        { opcode: OP.pushbyte, operands: [["s8", 0]], push: 1 },
+        { opcode: OP.jump, branchTo: "done" },
+        { label: "compute" },
+        getlocal(1),
+        { opcode: OP.iffalse, branchTo: "skip", pop: 1 },
+        getlocal(1),
+        get(mn.basePowerName),
+        pushStr(procCriticalHitStr),
+        { opcode: OP.ifne, branchTo: "skip", pop: 2 },
+        ...entity,
+        { opcode: OP.iffalse, branchTo: "skip", pop: 1 },
+        ...entity,
+        get(mn.mMasterClass),
+        pushStr(sentinelStr),
+        { opcode: OP.ifne, branchTo: "skip", pop: 2 },
+        ...entity,
+        get(mn.meleeDamage),
+        { opcode: OP.iffalse, branchTo: "skip", pop: 1 },
+        ...computeConversionBonus(mn, entity),
+        { opcode: OP.jump, branchTo: "done" },
+        { label: "skip" },
+        { opcode: OP.pushbyte, operands: [["s8", 0]], push: 1 },
+        { label: "done" },
+        { opcode: OP.add, pop: 2, push: 1 },
+        setlocal(4),
+    ]);
 }
 
 // ---- SWF patching -----------------------------------------------------------
@@ -641,25 +750,19 @@ function patchSwf(swfPath: string, verifyOnly: boolean): void {
     });
 
     const mn = resolveMultinames(abc);
-    const meleeBlock = buildMeleeHitBlock(mn, strIdx, meleeStr, true);
-    const critBlock = buildCritBlock(mn, strIdx, procCriticalHitStr, true);
+    const meleeBlock = buildMeleeHitBlock(mn, sentinelStr);
+    const critBlock = buildCritBlock(mn, sentinelStr, procCriticalHitStr);
 
-    // Every block an earlier revision of this patch could have left behind: the unguarded
-    // variant of the current rates, and both variants of every superseded rate set.
-    const staleMeleeBlocks = [
-        buildMeleeHitBlock(mn, strIdx, meleeStr, false),
-        ...LEGACY_RATES.flatMap((rates) => [
-            buildMeleeHitBlock(mn, strIdx, meleeStr, true, rates),
-            buildMeleeHitBlock(mn, strIdx, meleeStr, false, rates),
-        ]),
-    ];
-    const staleCritBlocks = [
-        buildCritBlock(mn, strIdx, procCriticalHitStr, false),
-        ...LEGACY_RATES.flatMap((rates) => [
-            buildCritBlock(mn, strIdx, procCriticalHitStr, true, rates),
-            buildCritBlock(mn, strIdx, procCriticalHitStr, false, rates),
-        ]),
-    ];
+    // Every block an earlier revision of this patch could have left behind: both null-guard
+    // variants of every superseded flat-add rate set.
+    const staleMeleeBlocks = LEGACY_RATES.flatMap((rates) => [
+        buildLegacyMeleeHitBlock(mn, strIdx, meleeStr, true, rates),
+        buildLegacyMeleeHitBlock(mn, strIdx, meleeStr, false, rates),
+    ]);
+    const staleCritBlocks = LEGACY_RATES.flatMap((rates) => [
+        buildLegacyCritBlock(mn, strIdx, procCriticalHitStr, true, rates),
+        buildLegacyCritBlock(mn, strIdx, procCriticalHitStr, false, rates),
+    ]);
     const staleBlockAt = (code: Buffer, offset: number, blocks: Buffer[]): Buffer | null =>
         blocks.find(
             (block) => code.length >= offset + block.length && code.subarray(offset, offset + block.length).equals(block),
@@ -823,9 +926,9 @@ function parseArgs(argv: string[]): { swfPath: string; verify: boolean } {
                 "Usage:",
                 "  npx ts-node src/server/scripts/patch-dungeonblitz-sentinel-passive-display.ts [--verify] [--swf <path>]",
                 "",
-                "Shows the server-side Sentinel passive (0.001% of max HP + 0.01% of Defense on",
-                "melee swings) in the client's damage floaters, so Defense charms visibly",
-                "increase the Sentinel's M1 and melee moveset damage (issue #726).",
+                "Shows the server-side Sentinel passive (0.1% of max HP converted into Attack)",
+                "in the client's damage floaters, so stacking Health visibly",
+                "increases the Sentinel's damage on every power (issue #726).",
             ].join("\n"));
             process.exit(0);
         }

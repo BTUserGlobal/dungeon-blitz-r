@@ -14,7 +14,6 @@ import {
 import { LevelHandler } from './LevelHandler';
 import { EntityState, EntityTeam } from '../core/Entity';
 import { MasterClassID } from '../core/Enums';
-import { resolveClientXmlDir } from '../utils/ClientXmlDir';
 import { EntityHandler } from './EntityHandler';
 import { MissionHandler } from './MissionHandler';
 import { areClientsInSameParty, getClientCharacterKey, sharesRoomIds, shouldShareCombatView } from '../core/PartySync';
@@ -4977,95 +4976,110 @@ export class CombatHandler {
     }
 
     /**
-     * Sentinel: the discipline's melee swing carries a slice of the wearer's own health pool,
-     * which is the stat a Sentinel actually stacks.
+     * Sentinel: 0.1% of the wearer's maximum Health is converted into Attack -- health is the
+     * stat the discipline stacks, and this is what makes stacking it offensive.
      *
-     * The powers are the Paladin weapon melee attacks -- GearTypes gives every Paladin sword,
-     * mace and axe one of SwordMelee/MaceMelee/AxeMelee, PunchMelee is the unarmed one, and
-     * SFMelee/SFMeleeCombo are what the swing becomes inside Sentinel Form. Those powers are
-     * shared by the whole class, which is exactly why this is server-side: the server knows
-     * MasterClass, so the bonus really is Sentinel-only where a weapon-data change would have
-     * handed it to every Justicar and Templar as well.
+     * Both Paladin passives are stat conversions now and share one shape (see
+     * convertStatToAttackBonus): a conversion into Attack is not a flat add to one swing, it
+     * is a bigger Attack for everything the character casts, so the bonus rides every power
+     * and scales with each power's BaseDamageMult exactly as real Attack would.
      *
-     * It used to ride ConcussionBolt, the discipline's *ranged* attack, with no Defense term
-     * at all (issue #670).
+     * That is a change from the two earlier shapes this passive had. It rode ConcussionBolt,
+     * the discipline's *ranged* attack, as a flat add (issue #670); then the weapon melee
+     * swings (SwordMelee/MaceMelee/AxeMelee/PunchMelee and the Sentinel Form pair) as a flat
+     * add plus a Defense term. The melee gate and the Defense term are both gone: "converted
+     * into attack" names one stat and no subset of powers.
      *
-     * The rates are the ones asked for: 0.001% of max HP and 0.01% of Defense. They are
-     * very small against the client's own stat tables, and the size is worth writing down so
-     * a later reader does not mistake it for a bug. A level-50 Paladin runs about 122k max HP
-     * and 1,680 Defense (GearType's per-level rune tables) against a basic swing of 5,264 --
-     * BaseDamageMult 1.0 times Attack. That is round(1.22) + round(0.168) = 1 damage per
-     * swing, and the Defense half rounds away entirely below 5,000 Defense, which no Paladin
-     * reaches. Earlier passes ran at 0.3% / 30% (368 + 504, about 17% of a swing) and before
-     * that at 0.01% / 0.1% (14 damage); this is two orders of magnitude under the smaller of
-     * the two.
+     * Size at level 50: about 122k max HP is 122 Attack on top of roughly 5,264, so a little
+     * over 2% more damage on every cast. Earlier passes, for reference, ran the melee-only
+     * flat add at 0.3% + 30% of Defense (~17% of one swing), then 0.01% + 0.1% (14 damage),
+     * then 0.001% + 0.01% (1 damage).
      *
-     * The two terms are rounded separately, so each is independently floored at 0 -- a
-     * Defense charm cannot push the armor term off zero at any Defense a character can wear.
-     *
-     * The Defense half needed the client to start telling the server its Defense, which it
-     * never had: patch-dungeonblitz-combat-stats-armor appends armorClass to packet 0xFC.
-     * That is why the term reads off the session rather than off anything the hit carries,
-     * and why it is written to survive a zero -- a browser can serve a cached SWF older than
-     * the server, and such a client sends the packet without the field. When that happens the
-     * Health half still lands and the Defense half is simply absent, which is the failure
-     * mode worth having.
+     * The server owns this because only the server knows MasterClass: the powers involved are
+     * shared by the whole class, so a weapon- or power-data change would have handed the
+     * bonus to every Justicar and Templar as well.
      */
-    private static readonly SENTINEL_MAX_HP_RATE = 0.00001;
-    private static readonly SENTINEL_ARMOR_RATE = 0.0001;
-    private static readonly SENTINEL_MELEE_POWER_NAMES = [
-        'SwordMelee',
-        'MaceMelee',
-        'AxeMelee',
-        'PunchMelee',
-        'SFMelee',
-        'SFMeleeCombo'
-    ];
-    private static sentinelMeleePowerIds: Set<number> | null = null;
+    private static readonly SENTINEL_MAX_HP_TO_ATTACK_RATE = 0.001;
 
     /**
-     * Resolved from the authored power data rather than hardcoded, because the ids are
-     * whatever PlayerPowerTypes says they are and a wrong constant here would silently
-     * attach the passive to some unrelated power.
+     * The shape both Paladin passives share: `rate` of `stat` becomes Attack.
+     *
+     * Attack is not a number the server owns -- the client derives it from gear, runes and
+     * mods and reports it in packet 0xFC as meleeDamage -- so the conversion is applied to the
+     * hit instead of to the stat. A hit is the power's BaseDamageMult times Attack, so
+     * multiplying it by (rate * stat) / Attack lands exactly the number a bigger Attack would
+     * have produced, for every power that scales off Attack, which for a Paladin is all of
+     * them. The power's own multiplier is carried for free: a x3 power converts three times as
+     * much as a x1 swing, which is what a stat does and a flat per-hit add does not.
+     *
+     * Attack itself is read from the attacker's entity records first and the session second.
+     * The entity records are the live copies but they are rebuilt on every level change, door
+     * hand-off and respawn, so a hit can arrive while both are fresh objects with no stats on
+     * them; the session fields are written by the same 0xFC handler and outlive all of that.
+     * With no source at all the passive pays nothing rather than guessing.
      */
-    private static getSentinelMeleePowerIds(): Set<number> {
-        if (CombatHandler.sentinelMeleePowerIds) {
-            return CombatHandler.sentinelMeleePowerIds;
+    private static convertStatToAttackBonus(
+        sourceSession: Client,
+        sourceEntity: any,
+        damage: number,
+        stat: number,
+        rate: number,
+        label: string
+    ): number {
+        if (!Number.isFinite(stat) || stat <= 0) {
+            return 0;
         }
 
-        const ids = new Set<number>();
-        CombatHandler.sentinelMeleePowerIds = ids;
-
-        const xmlDir = resolveClientXmlDir(['PlayerPowerTypes.xml']);
-        if (!xmlDir) {
-            console.warn('[CombatHandler] PlayerPowerTypes.xml not found; the Sentinel melee passive is inactive.');
-            return ids;
-        }
-
-        try {
-            const xml = fs.readFileSync(path.join(xmlDir, 'PlayerPowerTypes.xml'), 'utf8');
-            for (const block of xml.match(/<Power PowerName="[^"]*">[\s\S]*?<\/Power>/g) ?? []) {
-                const name = block.match(/<Power PowerName="([^"]*)">/)?.[1] ?? '';
-                if (!CombatHandler.SENTINEL_MELEE_POWER_NAMES.some((base) => name === base || new RegExp(`^${base}\\d+$`).test(name))) {
-                    continue;
-                }
-
-                const powerId = Math.round(Number(block.match(/<PowerID>([^<]*)<\/PowerID>/)?.[1] ?? 0));
-                if (Number.isFinite(powerId) && powerId > 0) {
-                    ids.add(powerId);
-                }
+        const localSource = sourceSession.clientEntID > 0 ? sourceSession.entities.get(sourceSession.clientEntID) : null;
+        const attack = Math.max(
+            Number(sourceEntity?.meleeDamage ?? 0),
+            Number(localSource?.meleeDamage ?? 0),
+            Number(sourceSession.authoritativeAttack ?? 0)
+        );
+        if (!Number.isFinite(attack) || attack <= 0) {
+            // Loud on purpose: a passive that silently pays nothing is indistinguishable from
+            // a passive that is switched off, which is how both of these were reported broken.
+            if (CombatHandler.notePaladinPassiveLog(sourceSession)) {
+                console.warn(`[${label}] passive skipped: no declared Attack`, {
+                    character: sourceSession.character?.name ?? '?',
+                    stat,
+                    hit: damage
+                });
             }
-            console.log(`[CombatHandler] Sentinel passive covers ${ids.size} melee attack rank(s).`);
-        } catch (err) {
-            console.warn('[CombatHandler] Could not read PlayerPowerTypes.xml; the Sentinel melee passive is inactive.', err);
+            return 0;
         }
 
-        return ids;
+        const bonus = Math.round(damage * rate * (stat / attack));
+        if (CombatHandler.notePaladinPassiveLog(sourceSession)) {
+            console.log(`[${label}] passive bonus`, {
+                character: sourceSession.character?.name ?? '?',
+                attack,
+                stat,
+                rate,
+                hit: damage,
+                bonus
+            });
+        }
+        return bonus;
+    }
+
+    private static readonly paladinPassiveLoggedAt = new Map<string, number>();
+
+    /** True at most once per SOULTHIEFT_LOG_THROTTLE_MS per session, so this is not per swing. */
+    private static notePaladinPassiveLog(session: Client): boolean {
+        const now = Date.now();
+        const key = String(session.token ?? session.character?.name ?? '?');
+        const lastAt = Math.max(0, Number(CombatHandler.paladinPassiveLoggedAt.get(key) ?? 0));
+        if (now - lastAt < CombatHandler.SOULTHIEFT_LOG_THROTTLE_MS) {
+            return false;
+        }
+        CombatHandler.paladinPassiveLoggedAt.set(key, now);
+        return true;
     }
 
     private static getSentinelMaxHpBonus(
         sourceSession: Client | null,
-        powerId: number,
+        sourceEntity: any,
         baseDamage: number
     ): number {
         if (
@@ -5075,34 +5089,31 @@ export class CombatHandler {
             return 0;
         }
 
-        if (!CombatHandler.getSentinelMeleePowerIds().has(Math.round(Number(powerId) || 0))) {
-            return 0;
-        }
-
         const damage = Math.max(0, Math.round(Number(baseDamage) || 0));
         if (damage <= 0) {
             return 0;
         }
 
+        // Max HP comes off the session: it is the one the server already treats as
+        // authoritative for this player (0xFC, clamped), and the entity copies mirror it.
         const maxHp = Math.max(0, Math.round(Number(sourceSession.authoritativeMaxHp ?? 0) || 0));
-        const armorClass = Math.max(0, Math.round(Number(sourceSession.authoritativeArmorClass ?? 0) || 0));
-        return Math.round(maxHp * CombatHandler.SENTINEL_MAX_HP_RATE)
-            + Math.round(armorClass * CombatHandler.SENTINEL_ARMOR_RATE);
+        return CombatHandler.convertStatToAttackBonus(
+            sourceSession,
+            sourceEntity,
+            damage,
+            maxHp,
+            CombatHandler.SENTINEL_MAX_HP_TO_ATTACK_RATE,
+            'Sentinel'
+        );
     }
 
     /**
-     * Justicar: a twentieth of the discipline's Expertise is added to its Attack (issue #670).
-     * The Justicar had no passive at all before this.
+     * Justicar: 5% of the discipline's Expertise is converted into Attack (issue #670). The
+     * Justicar had no passive at all before this, and it shipped at 10%, which was too strong
+     * for something that rides every power with no cost and no cooldown.
      *
-     * It shipped at 10% and came back too strong for how cheap it is -- it rides every power
-     * the discipline has, with no cost and no cooldown -- so the rate is 5%.
-     *
-     * Expressed as a share of the hit rather than as a stat, because a stat is not something
-     * the server owns -- the client computes Attack and Expertise and reports both in 0xFC as
-     * meleeDamage and magicDamage. A hit's damage is the power's BaseDamageMult times Attack,
-     * so scaling it by Expertise/Attack lands the same number that adding 5% of Expertise to
-     * Attack would have, for any power that scales off Attack -- which for a Paladin is all of
-     * them.
+     * Same conversion as the Sentinel's, over Expertise instead of max Health -- the client
+     * reports it in 0xFC as magicDamage. See convertStatToAttackBonus.
      *
      * Like Soulthieft, the floating combat number the attacker's own client draws will show
      * the hit before the bonus; the health bar is server authoritative and drops by the real
@@ -5128,17 +5139,20 @@ export class CombatHandler {
             return 0;
         }
 
-        // Either copy of the player's entity will do -- CommandHandler writes the declared
-        // stats to both the session's own map and the level's -- but only one of them is
-        // guaranteed to be in hand at a given hit site.
         const localSource = sourceSession.clientEntID > 0 ? sourceSession.entities.get(sourceSession.clientEntID) : null;
-        const attack = Math.max(Number(sourceEntity?.meleeDamage ?? 0), Number(localSource?.meleeDamage ?? 0));
-        const expertise = Math.max(Number(sourceEntity?.magicDamage ?? 0), Number(localSource?.magicDamage ?? 0));
-        if (!Number.isFinite(attack) || !Number.isFinite(expertise) || attack <= 0 || expertise <= 0) {
-            return 0;
-        }
-
-        return Math.round(damage * CombatHandler.JUSTICAR_EXPERTISE_TO_ATTACK_RATE * (expertise / attack));
+        const expertise = Math.max(
+            Number(sourceEntity?.magicDamage ?? 0),
+            Number(localSource?.magicDamage ?? 0),
+            Number(sourceSession.authoritativeExpertise ?? 0)
+        );
+        return CombatHandler.convertStatToAttackBonus(
+            sourceSession,
+            sourceEntity,
+            damage,
+            expertise,
+            CombatHandler.JUSTICAR_EXPERTISE_TO_ATTACK_RATE,
+            'Justicar'
+        );
     }
 
     private static updatePlayerTargetAfterHit(targetSession: Client, damage: number, preventDeath: boolean = false): PlayerHitResolution {
@@ -5806,7 +5820,7 @@ export class CombatHandler {
             damage = AdminRuntimeSettings.scaleDamage(damage);
             soulthieftBonus = CombatHandler.getSoulthieftMaxHpBonus(sourceSession, targetEntity, damage, levelScope);
             damage += soulthieftBonus;
-            damage += CombatHandler.getSentinelMaxHpBonus(sourceSession, info.powerId, damage);
+            damage += CombatHandler.getSentinelMaxHpBonus(sourceSession, sourceEntity, damage);
             damage += CombatHandler.getJusticarExpertiseBonus(sourceSession, sourceEntity, damage);
         } else if (isPlayerSource && targetSession && targetSession !== sourceSession) {
             // PvP. The hostile branch above is gated on a non-player target, so a player
