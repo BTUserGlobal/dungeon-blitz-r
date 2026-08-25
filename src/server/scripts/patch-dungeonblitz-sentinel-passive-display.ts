@@ -22,8 +22,8 @@ import {
 /**
  * Show the Sentinel passive in the damage floaters (issue #726).
  *
- * The Sentinel passive ("your melee attacks also strike for 0.001% of your maximum
- * Health and 0.01% of your Defense") lives on the server: CombatHandler adds
+ * The Sentinel passive ("your melee attacks also strike for 0.1% of your maximum
+ * Health and 0.1% of your Defense") lives on the server: CombatHandler adds
  * getSentinelMaxHpBonus to every melee hit, because the server is the only side
  * that can tell a Sentinel from a Justicar or Templar by MasterClass. That works,
  * but the client draws its own floating damage numbers from the hits it computed
@@ -37,8 +37,8 @@ import {
  * simply keeps today's behavior.
  *
  *   - The computation mirrors CombatHandler.SENTINEL_MAX_HP_RATE /
- *     SENTINEL_ARMOR_RATE (0.00001 / 0.0001) and the SENTINEL_MELEE_POWER_NAMES set,
- *     using maxHP / 1000 / 100 and armorClass / 10000 so no double constants are
+ *     SENTINEL_ARMOR_RATE (0.001 / 0.001) and the SENTINEL_MELEE_POWER_NAMES set,
+ *     using maxHP / 1000 and armorClass / 1000 so no double constants are
  *     needed. Keep them in lockstep or the floater and the health bar disagree.
  *   - The MasterClass check is the same boundary the server uses: without it,
  *     SwordMelee/MaceMelee/AxeMelee/PunchMelee would hand the bonus to every
@@ -81,11 +81,10 @@ const DEFAULT_SWF = path.resolve(
 );
 const INDEX_HTML = path.resolve(__dirname, "..", "..", "client", "content", "localhost", "index.html");
 
-// Must agree with CombatHandler.SENTINEL_MAX_HP_RATE and SENTINEL_ARMOR_RATE:
-// 0.001% of max HP and 0.01% of Defense. Expressed as integer ratios so the block only
-// needs pushshort operands. The denominators are emitted as pushshort
-// operands, whose value must stay inside a signed 16-bit range, so 100000 is emitted as
-// two successive divides (1000 then 100) rather than one out-of-range constant.
+// Must agree with CombatHandler.SENTINEL_MAX_HP_RATE and SENTINEL_ARMOR_RATE: 0.1% of max
+// HP and 0.1% of Defense. Expressed as integer ratios so the block only needs pushshort
+// operands, whose value must stay inside a signed 16-bit range -- hence the denominator is a
+// list: anything above 32767 is emitted as successive divides instead of one constant.
 interface Rates {
     maxHpNum: number;
     maxHpDen: number[];
@@ -93,7 +92,7 @@ interface Rates {
     armorDen: number[];
 }
 
-const RATES: Rates = { maxHpNum: 1, maxHpDen: [1000, 100], armorNum: 1, armorDen: [10000] };
+const RATES: Rates = { maxHpNum: 1, maxHpDen: [1000], armorNum: 1, armorDen: [1000] };
 
 // Rate sets this patch has shipped before. A SWF patched by an earlier revision carries a
 // block built from one of these, and it has to be stripped rather than prepended to -- the
@@ -101,6 +100,8 @@ const RATES: Rates = { maxHpNum: 1, maxHpDen: [1000, 100], armorNum: 1, armorDen
 // here would leave the old block in place and add the new one on top of it, doubling the
 // floater bonus. Both null-guard variants of each set are checked.
 const LEGACY_RATES: Rates[] = [
+    // 0.001% of max HP + 0.01% of Defense.
+    { maxHpNum: 1, maxHpDen: [1000, 100], armorNum: 1, armorDen: [10000] },
     // 0.3% of max HP + 30% of Defense.
     { maxHpNum: 3, maxHpDen: [1000], armorNum: 3, armorDen: [10] },
 ];
@@ -400,7 +401,7 @@ const divideBy = (denominators: number[]): Emitted[] =>
     denominators.flatMap((den) => [pushShort(den), { opcode: OP.divide, pop: 2, push: 1 } as Emitted]);
 
 /**
- * The shared arithmetic: Math.round(1 * ent.maxHP / 1000 / 100) + Math.round(1 * ent.armorClass / 10000),
+ * The shared arithmetic: Math.round(1 * ent.maxHP / 1000) + Math.round(1 * ent.armorClass / 1000),
  * where `entity` pushes the attacker Entity (param2 for the melee floater, this.var_3 for the
  * crit floater). Leaves the bonus on the stack.
  */
@@ -823,7 +824,7 @@ function parseArgs(argv: string[]): { swfPath: string; verify: boolean } {
                 "Usage:",
                 "  npx ts-node src/server/scripts/patch-dungeonblitz-sentinel-passive-display.ts [--verify] [--swf <path>]",
                 "",
-                "Shows the server-side Sentinel passive (0.001% of max HP + 0.01% of Defense on",
+                "Shows the server-side Sentinel passive (0.1% of max HP + 0.1% of Defense on",
                 "melee swings) in the client's damage floaters, so Defense charms visibly",
                 "increase the Sentinel's M1 and melee moveset damage (issue #726).",
             ].join("\n"));

@@ -1,8 +1,8 @@
 /**
  * Regression test for the Sentinel passive (issue #726).
  *
- * The passive -- "your melee attacks also strike for 0.001% of your maximum Health
- * and 0.01% of your Defense" -- is applied server-side on every melee hit
+ * The passive -- "your melee attacks also strike for 0.1% of your maximum Health
+ * and 0.1% of your Defense" -- is applied server-side on every melee hit
  * (CombatHandler.getSentinelMaxHpBonus). The Defense term reads the player's
  * declared armorClass from packet 0xFC, which is exactly the channel Defense
  * charms act through: the client folds each charm's ArmorBonus into Entity.armorClass,
@@ -11,10 +11,9 @@
  * This test locks in that chain so a future change cannot silently detach the
  * passive from Defense again: the rates, the melee power list, the class gate,
  * the old-client zero-Defense fallback, and what a Defense charm is worth at the
- * current rate. At 0.01% that is nothing a player can see -- an Onyx10's +28
- * Defense is 0.0028 damage, and the armor term itself rounds to zero below 5,000
- * Defense -- so the charm assertions below check the rate arithmetic, not a
- * visible gain.
+ * current rate. At 0.1% the Defense term is the small half by design -- a level-50
+ * Paladin's 1,680 Defense is 2 damage against 122 from the Health half -- so the
+ * charm assertions below check the rate arithmetic, not a visible gain.
  *
  * The display twin of this test is the client patch
  * patch-dungeonblitz-sentinel-passive-display.ts, which shows the same bonus in
@@ -68,12 +67,12 @@ const meleePowerIds: Set<number> = (CombatHandler as any).getSentinelMeleePowerI
 
 const assertions: Array<[string, () => boolean]> = [
     [
-        'the max HP rate is 0.001%',
-        () => (CombatHandler as any).SENTINEL_MAX_HP_RATE === 0.00001
+        'the max HP rate is 0.1%',
+        () => (CombatHandler as any).SENTINEL_MAX_HP_RATE === 0.001
     ],
     [
-        'the Defense rate is 0.01%',
-        () => (CombatHandler as any).SENTINEL_ARMOR_RATE === 0.0001
+        'the Defense rate is 0.1%',
+        () => (CombatHandler as any).SENTINEL_ARMOR_RATE === 0.001
     ],
     [
         'the melee power set resolves from PlayerPowerTypes.xml',
@@ -100,24 +99,24 @@ const assertions: Array<[string, () => boolean]> = [
         () => !meleePowerIds.has(SF_RANGED_ID)
     ],
     [
-        'the passive hits for 0.001% of max HP plus 0.01% of Defense',
+        'the passive hits for 0.1% of max HP plus 0.1% of Defense',
         () => getBonus(sentinelSession(BASE_ARMOR), SF_MELEE_ID, 5_264)
-            === Math.round(0.00001 * MAX_HP) + Math.round(0.0001 * BASE_ARMOR)
+            === Math.round(0.001 * MAX_HP) + Math.round(0.001 * BASE_ARMOR)
     ],
     [
-        'an Onyx10 Defense charm (+28 Defense) moves the armor term by 0.01% of 28',
+        'an Onyx10 Defense charm (+28 Defense) moves the armor term by 0.1% of 28',
         () => {
             const without = getBonus(sentinelSession(BASE_ARMOR), SF_MELEE_ID, 5_264);
             const withCharm = getBonus(sentinelSession(BASE_ARMOR + ONYX10_ARMOR_BONUS), SF_MELEE_ID, 5_264);
-            return withCharm - without === Math.round(0.0001 * ONYX10_ARMOR_BONUS);
+            return withCharm - without === Math.round(0.001 * ONYX10_ARMOR_BONUS);
         }
     ],
     [
-        'Defense scales the passive point for point at 0.01%',
+        'Defense scales the passive point for point at 0.1%',
         () => {
             const low = getBonus(sentinelSession(1_000), SF_MELEE_ID, 5_264);
             const high = getBonus(sentinelSession(1_100), SF_MELEE_ID, 5_264);
-            return high - low === Math.round(0.0001 * 100);
+            return high - low === Math.round(0.001 * 100);
         }
     ],
     [
@@ -134,7 +133,7 @@ const assertions: Array<[string, () => boolean]> = [
     ],
     [
         'a zero declared Defense (old client) keeps the max HP half only',
-        () => getBonus(sentinelSession(0), SF_MELEE_ID, 5_264) === Math.round(0.00001 * MAX_HP)
+        () => getBonus(sentinelSession(0), SF_MELEE_ID, 5_264) === Math.round(0.001 * MAX_HP)
     ],
     [
         'a non-damaging hit gets no passive',
