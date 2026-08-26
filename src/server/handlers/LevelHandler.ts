@@ -6142,12 +6142,29 @@ export class LevelHandler {
                 getClientLevelScope(client)
             )
         );
+        // Client-spawned dungeon mobs do not all emit a later 0x0D destroy. SandWorms on the
+        // normal Ancient Unrest route, for example, report only this 0x07 DEAD transition while
+        // treasure-room worms also destroy their corpse. Rejecting DEAD solely because the
+        // server's derived HP pool is still positive therefore makes the same quest count only
+        // in those treasure rooms.
+        //
+        // Accept the terminal state when an active enemy-kill mission explicitly matches this
+        // mob. Dungeon bosses and authored completion objectives keep their stricter authority
+        // path below, so a side quest cannot bypass dungeon completion validation.
+        const acceptsEnemyKillMissionTerminal = Boolean(
+            isEnemyCanonical &&
+            isDefeatEntState &&
+            Boolean(canonicalEntity?.clientSpawned ?? ent?.clientSpawned) &&
+            MissionHandler.shouldWaitForEnemyKillStateMissionProgress(client, canonicalEntity) &&
+            !MissionHandler.shouldProcessEnemyKillStateDungeonCompletion(client, canonicalEntity)
+        );
         const canonicalTerminal = isEnemyCanonical && (
             acceptsClientAuthorityTerminal ||
+            acceptsEnemyKillMissionTerminal ||
             canonicalDestroyed ||
             (Number.isFinite(canonicalHp) && canonicalHp <= 0)
         );
-        if (acceptsClientAuthorityTerminal) {
+        if (acceptsClientAuthorityTerminal || acceptsEnemyKillMissionTerminal) {
             for (const acceptedEntity of new Set([canonicalEntity, ent])) {
                 if (!acceptedEntity || typeof acceptedEntity !== 'object') {
                     continue;
