@@ -10,12 +10,13 @@ import { EntityState, EntityTeam } from '../core/Entity';
 import { LevelConfig } from '../core/LevelConfig';
 import { MissionLoader } from '../data/MissionLoader';
 import { MissionID } from '../data/runtime';
+import { CombatHandler } from '../handlers/CombatHandler';
 import { LevelHandler } from '../handlers/LevelHandler';
 import { BitBuffer } from '../network/protocol/bitBuffer';
 
 type SentPacket = { id: number; payload: Buffer };
 
-const DUNGEON = 'AC_Mission1';
+const DUNGEON = 'SD_Mission5';
 const ENTITY_ID = 75301;
 
 function ensureDataLoaded(): void {
@@ -85,7 +86,11 @@ async function main(): Promise<void> {
         name: 'SandWorm',
         isPlayer: false,
         team: EntityTeam.ENEMY,
-        clientSpawned: true,
+        // EntityHandler.normalizeHybridClientSpawnHostileCanonical deliberately turns the
+        // original clientSpawned flag off on the canonical copy and replaces it with this flag.
+        // The issue only reproduces when the regression mirrors that production shape.
+        clientSpawned: false,
+        hybridCanonicalHostile: true,
         entState: EntityState.ACTIVE,
         dead: false,
         destroyed: false,
@@ -103,39 +108,47 @@ async function main(): Promise<void> {
     GlobalState.sessionsByToken.set(client.token, client);
     GlobalState.levelEntities.set(scope, new Map([[ENTITY_ID, sandworm]]));
 
-    LevelHandler.handleEntityIncrementalUpdate(client, buildDeadStatePayload(ENTITY_ID));
+    // Normal-route worms end through the server's final-hit calculation without sending the
+    // later 0x07 DEAD/0x0D destroy signal emitted by the treasure-room variants.
+    sandworm.hp = 0;
+    sandworm.dead = true;
+    sandworm.entState = EntityState.DEAD;
+    (CombatHandler as any).handleEnemyDefeatState(client, scope, ENTITY_ID, sandworm);
     await new Promise<void>((resolve) => setImmediate(resolve));
 
     const mission = character.missions[String(MissionID.CollectWormGlands)];
-    assert.equal(mission.currCount, 1, 'a normal-route SandWorm DEAD state must add one gland');
+    assert.equal(mission.currCount, 1, 'a server-resolved normal-route SandWorm kill must add one gland');
     assert.equal(mission.state, 1, 'one of fifteen glands keeps the mission in progress');
-    assert.equal(sandworm.hp, 0, 'the accepted quest-mob death must converge canonical HP to zero');
-    assert.equal(sandworm.entState, EntityState.DEAD, 'the accepted quest mob must remain dead');
     assert.ok(
         sentPackets.some((packet) => packet.id === 0x83),
         'the client must receive an immediate mission progress packet'
     );
 
-    const unrelatedId = ENTITY_ID + 1;
-    const unrelatedEnemy = {
+    LevelHandler.handleEntityIncrementalUpdate(client, buildDeadStatePayload(ENTITY_ID));
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    assert.equal(mission.currCount, 1, 'a later terminal packet must not count the same worm twice');
+
+    const serverOwnedId = ENTITY_ID + 1;
+    const serverOwnedEnemy = {
         ...sandworm,
-        id: unrelatedId,
-        name: 'GoblinBrute',
+        id: serverOwnedId,
         hp: 3_000,
         dead: false,
         destroyed: false,
         entState: EntityState.ACTIVE,
-        questDefeatProcessed: false
+        questDefeatProcessed: false,
+        clientSpawned: false,
+        hybridCanonicalHostile: false
     };
-    client.entities.set(unrelatedId, unrelatedEnemy);
-    GlobalState.levelEntities.get(scope)?.set(unrelatedId, unrelatedEnemy);
+    client.entities.set(serverOwnedId, serverOwnedEnemy);
+    GlobalState.levelEntities.get(scope)?.set(serverOwnedId, serverOwnedEnemy);
 
-    LevelHandler.handleEntityIncrementalUpdate(client, buildDeadStatePayload(unrelatedId));
+    LevelHandler.handleEntityIncrementalUpdate(client, buildDeadStatePayload(serverOwnedId));
     await new Promise<void>((resolve) => setImmediate(resolve));
 
-    assert.equal(mission.currCount, 1, 'a non-SandWorm death must not advance the gland mission');
-    assert.equal(unrelatedEnemy.hp, 3_000, 'a non-matching positive-HP enemy keeps the alive correction');
-    assert.equal(unrelatedEnemy.entState, EntityState.ACTIVE, 'the mission exception must not accept unrelated deaths');
+    assert.equal(mission.currCount, 1, 'an untrusted server-owned death must not advance the gland mission');
+    assert.equal(serverOwnedEnemy.hp, 3_000, 'a positive-HP server-owned enemy keeps the alive correction');
+    assert.equal(serverOwnedEnemy.entState, EntityState.ACTIVE, 'the mission exception must not bypass server authority');
 
     console.log('sandworm_quest_dungeon_progress_regression: ok');
 }

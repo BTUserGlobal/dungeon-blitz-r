@@ -1200,6 +1200,33 @@ export class MissionHandler {
         return false;
     }
 
+    /**
+     * Ancient Unrest's normal-route SandWorms do not emit the terminal entity-state/destroy
+     * packet that most client-authored dungeon enemies send after the final hit. Waiting for
+     * that packet therefore loses the kill, while the treasure-room worms happen to work.
+     *
+     * The combat handler has already reduced the canonical hostile to zero HP before asking
+     * this question, so accepting that server-resolved death is safe for the two non-boss worm
+     * variants. The authored SandWormGreater boss keeps the stricter dungeon-completion path.
+     */
+    static shouldAcceptServerResolvedEnemyKillMissionProgress(client: Client, defeatedEntity: any): boolean {
+        const currentLevel = LevelConfig.normalizeLevelName(
+            client.currentLevel || String(client.character?.CurrentLevel?.name ?? '')
+        );
+        if (currentLevel !== 'SD_Mission5' && currentLevel !== 'SD_Mission5Hard') {
+            return false;
+        }
+
+        const acceptedNames = currentLevel === 'SD_Mission5Hard'
+            ? new Set(['SandWormHard', 'SandWorm2Hard'])
+            : new Set(['SandWorm', 'SandWorm2']);
+        if (!MissionHandler.getDefeatedEnemyNames(defeatedEntity).some((name) => acceptedNames.has(name))) {
+            return false;
+        }
+
+        return MissionHandler.hasActiveEnemyKillMissionProgress(client, defeatedEntity);
+    }
+
     private static hasActiveEnemyKillMissionProgress(client: Client, destroyedEntity: any): boolean {
         if (!client.character) {
             return false;

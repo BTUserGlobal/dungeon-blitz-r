@@ -5336,7 +5336,8 @@ export class CombatHandler {
         if (
             !options.fromDestroy &&
             !options.fromKillState &&
-            MissionHandler.shouldWaitForEnemyKillStateMissionProgress(client, entity)
+            MissionHandler.shouldWaitForEnemyKillStateMissionProgress(client, entity) &&
+            !MissionHandler.shouldAcceptServerResolvedEnemyKillMissionProgress(client, entity)
         ) {
             return;
         }

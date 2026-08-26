@@ -6154,7 +6154,12 @@ export class LevelHandler {
         const acceptsEnemyKillMissionTerminal = Boolean(
             isEnemyCanonical &&
             isDefeatEntState &&
-            Boolean(canonicalEntity?.clientSpawned ?? ent?.clientSpawned) &&
+            Boolean(
+                canonicalEntity?.clientSpawned ||
+                canonicalEntity?.hybridCanonicalHostile ||
+                ent?.clientSpawned ||
+                ent?.hybridCanonicalHostile
+            ) &&
             MissionHandler.shouldWaitForEnemyKillStateMissionProgress(client, canonicalEntity) &&
             !MissionHandler.shouldProcessEnemyKillStateDungeonCompletion(client, canonicalEntity)
         );
